@@ -74,7 +74,8 @@ struct Settings
 	double radius = 0;
 	int lloyd = 1;
 	double gap = 0;
-	std::string texture;         // empty = most common texture of the brush
+	std::string texture = DEFAULT_CUT_TEXTURE;   // empty = most common texture of the brush
+	bool group = true;
 	bool detail = false;
 	bool selectAfter = true;
 };
@@ -267,7 +268,8 @@ static bool fractureSelection( const Settings& s, FractureSummary& summary, std:
 	const std::string cutShader = s.texture.empty() ? mostCommonShader( source ) : s.texture;
 	const int detail = ( sourceIsDetail || s.detail ) ? int( BRUSH_DETAIL_MASK ) : 0;
 
-	scene::Node& parent = path.parent();
+	const scene::Path parentPath = chunkParent( path, s.group, summary.note );
+	scene::Node& parent = parentPath.top();
 	std::vector<scene::Node*> chunks;
 	for ( const fracture::Cell& cell : result.cells ) {
 		NodeSmartReference brush( GlobalBrushCreator().createBrush() );
@@ -292,7 +294,7 @@ static bool fractureSelection( const Settings& s, FractureSummary& summary, std:
 	GlobalSelectionSystem().setSelectedAll( false );
 	Path_deleteTop( path );
 	if ( s.selectAfter )
-		selectChunks( path, chunks );
+		selectChunks( parentPath, chunks );
 	SceneChangeNotify();
 
 	globalOutputStream() << "VoronoiFracture3D: " << summary.chunks << " chunks, " << summary.faces << " faces"
@@ -398,6 +400,7 @@ static void showDialog(){
 	tex_hbox->setContentsMargins( 0, 0, 0, 0 );
 	auto *texture_edit = new QLineEdit( QString::fromStdString( g.texture ) );
 	texture_edit->setPlaceholderText( "empty = most common texture of the brush" );
+	texture_edit->setToolTip( "Texture of the new faces between chunks. Defaults to caulk." );
 	auto *tex_pick = new QPushButton( "Pick" );
 	tex_pick->setFixedWidth( 48 );
 	tex_hbox->addWidget( texture_edit );
@@ -419,6 +422,10 @@ static void showDialog(){
 		GlobalRadiant().TextureBrowser_show();
 	} );
 
+	auto *group_check = new QCheckBox( "Put chunks in a func_group" );
+	group_check->setChecked( g.group );
+	group_check->setToolTip( "Makes one func_group holding all chunks. Not done when the brush already belongs to another entity." );
+	form->addRow( "", group_check );
 	auto *detail_check = new QCheckBox( "Make chunks detail" );
 	detail_check->setChecked( g.detail );
 	form->addRow( "", detail_check );
@@ -456,6 +463,7 @@ static void showDialog(){
 		s.lloyd = lloyd_spin->value();
 		s.gap = gap_spin->value();
 		s.texture = texture_edit->text().trimmed().toStdString();
+		s.group = group_check->isChecked();
 		s.detail = detail_check->isChecked();
 		s.selectAfter = select_check->isChecked();
 		return s;
@@ -556,10 +564,14 @@ class VoronoiFracture3DDependencies :
 	public GlobalUndoModuleRef,
 	public GlobalSceneGraphModuleRef,
 	public GlobalSelectionModuleRef,
+	public GlobalEntityModuleRef,
+	public GlobalEntityClassManagerModuleRef,
 	public GlobalBrushModuleRef
 {
 public:
 	VoronoiFracture3DDependencies() :
+		GlobalEntityModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "entities" ) ),
+		GlobalEntityClassManagerModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "entityclass" ) ),
 		GlobalBrushModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "brushtypes" ) ){
 	}
 };

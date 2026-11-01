@@ -81,7 +81,8 @@ struct Settings
 	double minThickness = 8;
 	bool hole = false;
 	double holeRadius = 64;
-	std::string texture;        // empty = inherit from the brush's front face
+	std::string texture = DEFAULT_CUT_TEXTURE;   // empty = inherit from the brush's front face
+	bool group = true;
 	bool detail = false;
 	bool selectAfter = true;
 	int randomSeed = 1;
@@ -186,7 +187,8 @@ static bool fractureSelection( const Settings& s, FractureSummary& summary, std:
 	texdef_t sideTexdef;
 	sideTexdef.scale[0] = sideTexdef.scale[1] = defaultTexdefScale();
 
-	scene::Node& parent = path.parent();
+	const scene::Path parentPath = chunkParent( path, s.group, summary.note );
+	scene::Node& parent = parentPath.top();
 	std::vector<scene::Node*> chunks;
 	for ( const fracture::Cell& cell : result.cells ) {
 		NodeSmartReference brush( GlobalBrushCreator().createBrush() );
@@ -224,7 +226,7 @@ static bool fractureSelection( const Settings& s, FractureSummary& summary, std:
 	Path_deleteTop( path );
 
 	if ( s.selectAfter ) {
-		selectChunks( path, chunks );
+		selectChunks( parentPath, chunks );
 	}
 	SceneChangeNotify();
 
@@ -370,6 +372,7 @@ static void showDialog(){
 	tex_hbox->setContentsMargins( 0, 0, 0, 0 );
 	auto *texture_edit = new QLineEdit( QString::fromStdString( g.texture ) );
 	texture_edit->setPlaceholderText( "empty = texture of the brush's front face" );
+	texture_edit->setToolTip( "Texture of the new faces between chunks. Defaults to caulk." );
 	auto *tex_pick = new QPushButton( "Pick" );
 	tex_pick->setFixedWidth( 48 );
 	tex_hbox->addWidget( texture_edit );
@@ -391,6 +394,10 @@ static void showDialog(){
 		GlobalRadiant().TextureBrowser_show();
 	} );
 
+	auto *group_check = new QCheckBox( "Put chunks in a func_group" );
+	group_check->setChecked( g.group );
+	group_check->setToolTip( "Makes one func_group holding all chunks. Not done when the brush already belongs to another entity." );
+	form->addRow( "", group_check );
 	auto *detail_check = new QCheckBox( "Make chunks detail" );
 	detail_check->setChecked( g.detail );
 	form->addRow( "", detail_check );
@@ -435,6 +442,7 @@ static void showDialog(){
 		s.hole = hole_check->isChecked();
 		s.holeRadius = hole_spin->value();
 		s.texture = texture_edit->text().trimmed().toStdString();
+		s.group = group_check->isChecked();
 		s.detail = detail_check->isChecked();
 		s.selectAfter = select_check->isChecked();
 		s.randomSeed = seed_spin->value();
@@ -515,10 +523,14 @@ class VoronoiFractureDependencies :
 	public GlobalUndoModuleRef,
 	public GlobalSceneGraphModuleRef,
 	public GlobalSelectionModuleRef,
+	public GlobalEntityModuleRef,
+	public GlobalEntityClassManagerModuleRef,
 	public GlobalBrushModuleRef
 {
 public:
 	VoronoiFractureDependencies() :
+		GlobalEntityModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "entities" ) ),
+		GlobalEntityClassManagerModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "entityclass" ) ),
 		GlobalBrushModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "brushtypes" ) ){
 	}
 };
