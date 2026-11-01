@@ -200,6 +200,9 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 		shape_combo->addItem( "Slope",            (int)ShapeType::Slope );
 		shape_combo->addItem( "Volcano",          (int)ShapeType::Volcano );
 		shape_combo->addItem( "Valley",           (int)ShapeType::Valley );
+		shape_combo->addItem( "Mesa",             (int)ShapeType::Mesa );
+		shape_combo->addItem( "Island",           (int)ShapeType::Island );
+		shape_combo->addItem( "Canyon",           (int)ShapeType::Canyon );
 		shape_combo->addItem( "Tunnel",           (int)ShapeType::Tunnel );
 		shape_combo->addItem( "Slope Tunnel",     (int)ShapeType::SlopeTunnel );
 		shape_combo->setCurrentIndex( s_shape_index );
@@ -592,7 +595,7 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 		QObject::connect( generate_btn, &QPushButton::clicked, [&](){ do_generate(); } );
 		QObject::connect( close_btn,    &QPushButton::clicked, &dialog, &QDialog::reject );
 
-		// Shape height label per shape type (index matches ShapeType enum value)
+		// Shape height label per shape type, indexed by ShapeType enum value (not by combo position).
 		static const char* shape_height_label[] = {
 			nullptr,           // Flat — row hidden
 			"Peak Height:",    // Hill
@@ -603,6 +606,9 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 			"Valley Depth:",   // Valley
 			"Tunnel Height:",  // Tunnel
 			"Slope Height:",   // SlopeTunnel
+			"Mesa Height:",    // Mesa
+			"Island Height:",  // Island
+			"Canyon Depth:",   // Canyon
 		};
 
 		// Returns true when slope height should be derived from the selection
@@ -662,13 +668,13 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 			const bool is_slope_tunnel = ( st == ShapeType::SlopeTunnel );
 			const bool is_tunnel_shape = ( st == ShapeType::Tunnel || st == ShapeType::SlopeTunnel );
 			const bool has_axis        = ( st == ShapeType::Slope || st == ShapeType::Ridge || st == ShapeType::Valley
-			                             || is_tunnel_shape );
+			                             || st == ShapeType::Canyon || is_tunnel_shape );
 
 			set_row_visible( axis_combo, has_axis );
 			set_row_visible( shape_height_spin, !is_flat );
 			if ( !is_flat ) {
 				if ( auto *lbl = qobject_cast<QLabel*>( form->labelForField( shape_height_spin ) ) )
-					lbl->setText( shape_height_label[idx] );
+					lbl->setText( shape_height_label[(int)st] );
 			}
 			set_row_visible( tunnel_height_spin, is_slope_tunnel );
 			// Terrace not applicable to flat tunnels (no slope to step),

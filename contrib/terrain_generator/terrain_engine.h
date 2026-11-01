@@ -35,7 +35,10 @@ enum class ShapeType {
 	Volcano     = 5,
 	Valley      = 6,
 	Tunnel      = 7,
-	SlopeTunnel = 8
+	SlopeTunnel = 8,
+	Mesa        = 9,
+	Island      = 10,
+	Canyon      = 11
 };
 
 enum class NoiseType {
@@ -45,7 +48,8 @@ enum class NoiseType {
 };
 
 // Direction Slope / Ridge / Valley / Tunnel / SlopeTunnel run along. Ignored
-// by radially symmetric shapes (Hill, Crater, Volcano).
+// by radially symmetric shapes (Hill, Crater, Volcano, Mesa, Island). Canyon follows Valley: the axis is the
+// one the cross-section varies along, so the channel itself runs along the other axis.
 enum class Axis {
 	X = 0,
 	Y = 1
