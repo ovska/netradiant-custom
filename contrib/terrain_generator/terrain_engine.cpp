@@ -172,6 +172,13 @@ TerrainMap generate_height_map( const BrushData& target, double step_x, double s
 				base_z = shape_height * 0.5 * ( 1.0 - std::cos( dist * std::numbers::pi ) );
 				break;
 			}
+			case ShapeType::Mesa: {
+				// Flat top out to PLATEAU, a short smooth cliff band down to FOOT, flat ground beyond.
+				constexpr double PLATEAU = 0.45, FOOT = 0.65;
+				const double t = std::clamp( ( center_dist - PLATEAU ) / ( FOOT - PLATEAU ), 0.0, 1.0 );
+				base_z = shape_height * ( 1.0 - t * t * ( 3.0 - 2.0 * t ) );
+				break;
+			}
 			default:
 				break;
 			}
