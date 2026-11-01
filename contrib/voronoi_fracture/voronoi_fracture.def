@@ -1,6 +1,0 @@
-; voronoi_fracture.def : Declares the module parameters for the DLL.
-
-LIBRARY      "VORONOI_FRACTURE"
-
-EXPORTS
-	Radiant_RegisterModules @1

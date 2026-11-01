@@ -1,4 +1,3 @@
-#include "voronoi_fracture.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,28 +36,12 @@
 
 #include "fracture.h"
 #include "plugin_common.h"
+#include "split_brush.h"
 
 namespace voronoi_fracture
 {
 
-QWidget* main_window;
-
-const char* init( void* hApp, void* pMainWidget ){
-	main_window = static_cast<QWidget*>( pMainWidget );
-	return "";
-}
-
-const char* getName(){
-	return "Voronoi Fracture";
-}
-
-const char* getCommandList(){
-	return "Fracture Selected Brush;-;About";
-}
-
-const char* getCommandTitleList(){
-	return "";
-}
+using split_brush::main_window;
 
 using namespace voronoi_common;
 
@@ -94,32 +77,6 @@ static void message( const char* text, const char* title, EMessageBoxType type )
 	GlobalRadiant().m_pfnMessageBox( main_window, text, title, type, 0 );
 }
 
-// The selected brush, if the selection is exactly one brush.
-static bool selectedBrush( scene::Path& path, const char*& error ){
-	if ( GlobalSelectionSystem().countSelected() != 1 ) {
-		error = "Select exactly one convex brush first.";
-		return false;
-	}
-	path = GlobalSelectionSystem().ultimateSelected().path();
-	if ( !Node_isBrush( path.top() ) ) {
-		error = "The selection is not a brush.\nSelect a single convex brush.";
-		return false;
-	}
-	if ( path.size() < 2 || Node_getTraversable( path.parent() ) == nullptr ) {
-		error = "The selected brush has no parent to put the chunks into.";
-		return false;
-	}
-	return true;
-}
-
-static int thinnestAxis( const AABB& bounds ){
-	int axis = 0;
-	for ( int i = 1; i < 3; ++i )
-		if ( bounds.extents[i] < bounds.extents[axis] )
-			axis = i;
-	return axis;
-}
-
 struct FractureSummary
 {
 	int chunks = 0;
@@ -145,11 +102,9 @@ static bool fractureSelection( const Settings& s, FractureSummary& summary, std:
 		error = "The selected brush has fewer than four faces.";
 		return false;
 	}
-	bool sourceIsDetail = false;
 	std::vector<fracture::Plane> planes;
 	for ( const SourceFace& face : source ) {
 		planes.push_back( face.plane );
-		sourceIsDetail |= ( face.contents & BRUSH_DETAIL_MASK ) != 0;
 	}
 
 	const AABB& bounds = GlobalSelectionSystem().getBoundsSelected();
@@ -182,64 +137,36 @@ static bool fractureSelection( const Settings& s, FractureSummary& summary, std:
 		return false;
 	}
 
-	UndoableCommand undo( "voronoiFracture.fracture" );
-
-	texdef_t sideTexdef;
-	sideTexdef.scale[0] = sideTexdef.scale[1] = defaultTexdefScale();
-
-	const scene::Path parentPath = chunkParent( path, s.group, summary.note );
-	scene::Node& parent = parentPath.top();
-	std::vector<scene::Node*> chunks;
-	for ( const fracture::Cell& cell : result.cells ) {
-		NodeSmartReference brush( GlobalBrushCreator().createBrush() );
-
-		// New side faces use the dialog's texture, or the shader of the face they were cut from when it is empty.
-		std::string sideShader = s.texture;
-		if ( sideShader.empty() ) {
-			int from = cell.frontFace >= 0 ? cell.faces[cell.frontFace].source : -1;
-			for ( size_t i = 0; from < 0 && i < cell.faces.size(); ++i )
-				from = cell.faces[i].source;
-			sideShader = source[std::max( from, 0 )].shader;
-		}
-		const int detail = ( sourceIsDetail || s.detail ) ? int( BRUSH_DETAIL_MASK ) : 0;
-
-		for ( const fracture::CellFace& face : cell.faces ) {
-			bool added;
-			if ( face.source >= 0 ) {
-				const SourceFace& original = source[face.source];
-				added = addFace( brush, face, original.shader, original.texdef, original.contents | detail );
-			}
-			else
-				added = addFace( brush, face, sideShader, sideTexdef, detail );
-			if ( added )
-				++summary.faces;
-			else
-				globalErrorStream() << "VoronoiFracture: skipped a degenerate face\n";
-		}
-		Node_getTraversable( parent )->insert( brush );
-		chunks.push_back( &brush.get() );
-		++summary.chunks;
-	}
+	ChunkOptions options;
+	options.group = s.group;
+	options.detail = s.detail;
+	options.selectAfter = s.selectAfter;
+	ChunkSummary built;
+	built.note = summary.note;
+	// New side faces use the dialog's texture, or the shader of the face they were cut from when it is empty.
+	replaceWithChunks( "voronoiFracture.fracture", path, source, result, options, [&]( const fracture::Cell& cell ){
+		if ( !s.texture.empty() )
+			return s.texture;
+		int from = cell.frontFace >= 0 ? cell.faces[cell.frontFace].source : -1;
+		for ( size_t i = 0; from < 0 && i < cell.faces.size(); ++i )
+			from = cell.faces[i].source;
+		return source[std::max( from, 0 )].shader;
+	}, built );
+	summary.chunks = built.chunks;
+	summary.faces = built.faces;
+	summary.note = built.note;
 	summary.removed = result.skippedHole;
 
-	GlobalSelectionSystem().setSelectedAll( false );
-	Path_deleteTop( path );
-
-	if ( s.selectAfter ) {
-		selectChunks( parentPath, chunks );
-	}
-	SceneChangeNotify();
-
-	globalOutputStream() << "VoronoiFracture: " << summary.chunks << " chunks, " << summary.faces << " faces"
+	globalOutputStream() << "SplitBrush 2D fracture: " << summary.chunks << " chunks, " << summary.faces << " faces"
 	                     << " (wall axis " << "XYZ"[params.axis] << ( params.side > 0 ? "+" : "-" )
 	                     << ", " << result.seedsPlaced << "/" << result.seedsRequested << " seeds placed, "
 	                     << result.skippedHole << " removed for the hole, " << result.skippedEmpty << " empty)\n";
 	if ( !summary.note.empty() )
-		globalOutputStream() << "VoronoiFracture: " << summary.note.c_str() << "\n";
+		globalOutputStream() << "SplitBrush 2D fracture: " << summary.note.c_str() << "\n";
 	return true;
 }
 
-static void showDialog(){
+void showDialog(){
 	// Only one dialog at a time; running the command again just raises the open one.
 	static QDialog* s_active_dialog = nullptr;
 	if ( s_active_dialog ) {
@@ -249,7 +176,7 @@ static void showDialog(){
 	}
 
 	QDialog dialog( main_window, Qt::Dialog | Qt::WindowCloseButtonHint );
-	dialog.setWindowTitle( "Voronoi Fracture" );
+	dialog.setWindowTitle( "Split Brush: 2D Fracture" );
 	s_active_dialog = &dialog;
 	dialog.setMinimumWidth( 420 );
 	auto *form = new QFormLayout( &dialog );
@@ -487,7 +414,7 @@ static void showDialog(){
 		}
 		else {
 			status_label->setText( QString() );
-			message( error.c_str(), "Voronoi Fracture", EMessageBoxType::Error );
+			message( error.c_str(), "Split Brush: 2D Fracture", EMessageBoxType::Error );
 		}
 	} );
 	QObject::connect( close_btn, &QPushButton::clicked, &dialog, &QDialog::reject );
@@ -504,61 +431,8 @@ static void showDialog(){
 	s_active_dialog = nullptr;
 }
 
-void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush ){
-	if ( string_equal( command, "About" ) ) {
-		message( "Voronoi Fracture\n\n"
-		         "Breaks a convex brush into irregular chunks using a Voronoi diagram,\n"
-		         "optionally with crater / bulge height offsets on the front face.",
-		         "About Voronoi Fracture", EMessageBoxType::Info );
-	}
-	else if ( string_equal( command, "Fracture Selected Brush" ) ) {
-		showDialog();
-	}
-}
-
 } // namespace voronoi_fracture
 
-class VoronoiFractureDependencies :
-	public GlobalRadiantModuleRef,
-	public GlobalUndoModuleRef,
-	public GlobalSceneGraphModuleRef,
-	public GlobalSelectionModuleRef,
-	public GlobalEntityModuleRef,
-	public GlobalEntityClassManagerModuleRef,
-	public GlobalBrushModuleRef
-{
-public:
-	VoronoiFractureDependencies() :
-		GlobalEntityModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "entities" ) ),
-		GlobalEntityClassManagerModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "entityclass" ) ),
-		GlobalBrushModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "brushtypes" ) ){
-	}
-};
-
-class VoronoiFractureModule : public TypeSystemRef
-{
-	_QERPluginTable m_plugin;
-public:
-	typedef _QERPluginTable Type;
-	STRING_CONSTANT( Name, "VoronoiFracture" );
-
-	VoronoiFractureModule(){
-		m_plugin.m_pfnQERPlug_Init                = &voronoi_fracture::init;
-		m_plugin.m_pfnQERPlug_GetName             = &voronoi_fracture::getName;
-		m_plugin.m_pfnQERPlug_GetCommandList      = &voronoi_fracture::getCommandList;
-		m_plugin.m_pfnQERPlug_GetCommandTitleList = &voronoi_fracture::getCommandTitleList;
-		m_plugin.m_pfnQERPlug_Dispatch            = &voronoi_fracture::dispatch;
-	}
-
-	_QERPluginTable* getTable(){
-		return &m_plugin;
-	}
-};
-
-typedef SingletonModule<VoronoiFractureModule, VoronoiFractureDependencies> SingletonVoronoiFractureModule;
-SingletonVoronoiFractureModule g_VoronoiFractureModule;
-
-extern "C" void RADIANT_DLLEXPORT Radiant_RegisterModules( ModuleServer& server ){
-	initialiseModule( server );
-	g_VoronoiFractureModule.selfRegister();
+void split_brush::showFracture2D(){
+	voronoi_fracture::showDialog();
 }

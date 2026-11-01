@@ -808,4 +808,96 @@ bool fractureBrush3D( const std::vector<Plane>& planes, const Params3D& params, 
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Subdivide
+// ---------------------------------------------------------------------------
+
+bool subdivideBrush( const std::vector<Plane>& planes, const SubdivideParams& params, Result& result, const char*& error ){
+	result = Result();
+	error = nullptr;
+	if ( params.axis < 0 || params.axis > 2 ) {
+		error = "Invalid wall axis.";
+		return false;
+	}
+
+	std::vector<Face3> brushFaces;
+	if ( !buildFaces( planes, brushFaces ) ) {
+		error = "The selected brush has no valid volume.";
+		return false;
+	}
+	double lo[3], hi[3];
+	for ( int i = 0; i < 3; ++i )
+		lo[i] = hi[i] = brushFaces[0].poly[0][i];
+	for ( const Face3& f : brushFaces )
+		for ( const Vec3& v : f.poly )
+			for ( int i = 0; i < 3; ++i ) {
+				lo[i] = std::min( lo[i], v[i] );
+				hi[i] = std::max( hi[i], v[i] );
+			}
+
+	const int a = ( params.axis + 1 ) % 3, b = ( params.axis + 2 ) % 3;
+	const int na = std::max( params.divisions[a], 1 ), nb = std::max( params.divisions[b], 1 );
+	if ( na * nb > 4096 ) {
+		error = "Too many cells (the limit is 4096).";
+		return false;
+	}
+	result.seedsRequested = na * nb;
+
+	auto cut = [&]( int axis, double position, bool keepBelow ){
+		Plane plane;
+		plane.n[axis] = keepBelow ? 1 : -1;
+		plane.d = keepBelow ? position : -position;
+		return plane;
+	};
+
+	for ( int i = 0; i < na; ++i )
+		for ( int j = 0; j < nb; ++j ) {
+			BuiltCell cell;
+			cell.planes = planes;
+			for ( size_t k = 0; k < planes.size(); ++k )
+				cell.labels.push_back( int( k ) );
+			// Only the cuts between neighbouring cells are added; the outermost cells run out to the brush's own faces.
+			auto addCut = [&]( int axis, int index, int count, double min, double max ){
+				if ( index > 0 ) {
+					cell.planes.push_back( cut( axis, min + ( max - min ) * index / count, false ) );
+					cell.labels.push_back( -1 );
+				}
+				if ( index < count - 1 ) {
+					cell.planes.push_back( cut( axis, min + ( max - min ) * ( index + 1 ) / count, true ) );
+					cell.labels.push_back( -1 );
+				}
+			};
+			addCut( a, i, na, lo[a], hi[a] );
+			addCut( b, j, nb, lo[b], hi[b] );
+
+			if ( !buildFaces( cell.planes, cell.faces ) ) {
+				++result.skippedEmpty;
+				continue;
+			}
+			compact( cell );
+			if ( params.gap > 0 ) {
+				for ( size_t k = 0; k < cell.planes.size(); ++k )
+					if ( cell.labels[k] < 0 )
+						cell.planes[k].d -= params.gap;
+				if ( !buildFaces( cell.planes, cell.faces ) ) {
+					++result.skippedEmpty;
+					continue;
+				}
+				compact( cell );
+			}
+			if ( volume( cell.faces ) <= kMinVolume ) {
+				++result.skippedEmpty;
+				continue;
+			}
+			result.cells.push_back( toCell( cell, i * nb + j, -1, false ) );
+		}
+
+	result.seedsPlaced = int( result.cells.size() );
+	if ( result.cells.empty() ) {
+		error = "Every cell was empty.";
+		return false;
+	}
+	return true;
+}
+
 } // namespace fracture

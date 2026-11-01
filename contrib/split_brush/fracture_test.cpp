@@ -1,6 +1,6 @@
 // Standalone checks for fracture.cpp (volume conservation, plane orientation, convexity, offsets).
 // Not part of the plugin build. Run with:
-//   c++ -std=c++17 -O1 -I. contrib/voronoi_fracture/fracture_test.cpp contrib/voronoi_fracture/fracture.cpp -o /tmp/fracture_test && /tmp/fracture_test
+//   c++ -std=c++17 -O1 -I. contrib/split_brush/fracture_test.cpp contrib/split_brush/fracture.cpp -o /tmp/fracture_test && /tmp/fracture_test
 #include "fracture.h"
 #include <cstdio>
 #include <cmath>
@@ -100,6 +100,25 @@ int main(){
 		Params3D h; h.count=100; h.lloyd=2; Result one; Params3D o; o.count=1; fractureBrush3D(hex,o,one,err); double hv=cellVolume(one.cells[0]);
 		Result rh; CHECK(fractureBrush3D(hex,h,rh,err),"3d hex"); checkResult(hex,rh,"3d hex100",true,hv);
 		Params3D huge; huge.gap=500; Result rz; CHECK(!fractureBrush3D(cube,huge,rz,err),"huge gap should fail");
+	}
+	{
+		// Subdivide: even grid, volume conserved, gap shrinks cells but never the outer faces.
+		auto box=boxPlanes(Vec3(-64,-8,-96),Vec3(64,8,96));
+		SubdivideParams q; q.axis=1; q.divisions[0]=4; q.divisions[2]=6;
+		Result r; CHECK(subdivideBrush(box,q,r,err),"subdivide");
+		CHECK(r.cells.size()==24,"cell count %zu",r.cells.size());
+		checkResult(box,r,"subdivide 4x6",true,128*16*192);
+		for(auto&c:r.cells) CHECK(c.faces.size()==6,"subdivide cell faces %zu",c.faces.size());
+		q.gap=1; Result rg; CHECK(subdivideBrush(box,q,rg,err),"subdivide gap");
+		double minX=1e9,maxX=-1e9,maxY=-1e9; double tot=0; for(auto&c:rg.cells){tot+=cellVolume(c); for(auto&f:c.faces)for(auto&v:f.poly){minX=std::min(minX,v[0]);maxX=std::max(maxX,v[0]);maxY=std::max(maxY,v[1]);}}
+		CHECK(std::fabs(minX+64)<1e-6&&std::fabs(maxX-64)<1e-6&&std::fabs(maxY-8)<1e-6,"outer faces moved %f %f %f",minX,maxX,maxY);
+		// cell 32x48: inset 1 on shared sides; corner cells lose on 2 sides, middle on 4 -> volume must be lower
+		CHECK(tot<128.0*16*192 && tot>128.0*16*192*0.9,"gap volume %f",tot);
+		// non-box: hex prism, wall axis Z, drops cells outside
+		std::vector<Plane> hex; for(int i=0;i<6;++i){ double a=i*3.14159265358979/3; Plane p; p.n=Vec3(cos(a),sin(a),0); p.d=64; hex.push_back(p);} Plane t; t.n=Vec3(0,0,1); t.d=8; hex.push_back(t); Plane b2; b2.n=Vec3(0,0,-1); b2.d=8; hex.push_back(b2);
+		SubdivideParams h; h.axis=2; h.divisions[0]=5; h.divisions[1]=5; Result one; Params3D o; o.count=1; fractureBrush3D(hex,o,one,err); double hv=cellVolume(one.cells[0]);
+		Result rh; CHECK(subdivideBrush(hex,h,rh,err),"subdivide hex"); checkResult(hex,rh,"subdivide hex",true,hv);
+		SubdivideParams one1; one1.axis=1; Result r1; CHECK(subdivideBrush(box,one1,r1,err) && r1.cells.size()==1,"1x1 should return the brush");
 	}
 	printf(fails?"%d FAILURES\n":"all ok\n",fails);
 	return fails?1:0;

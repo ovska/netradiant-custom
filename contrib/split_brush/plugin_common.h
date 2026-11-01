@@ -1,7 +1,9 @@
 // Scene / brush helpers shared by the Voronoi fracture plugins.
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -10,6 +12,8 @@
 #include "ieclass.h"
 #include "ientity.h"
 #include "iscenegraph.h"
+#include "iselection.h"
+#include "iundo.h"
 #include "qerplugin.h"
 #include "scenelib.h"
 #include "string/string.h"
@@ -129,6 +133,115 @@ inline void selectChunks( const scene::Path& parent, const std::vector<scene::No
 		selectPath( chunkPath, true );
 		chunkPath.pop();
 	}
+}
+
+/// The selected brush, if the selection is exactly one brush.
+inline bool selectedBrush( scene::Path& path, const char*& error ){
+	if ( GlobalSelectionSystem().countSelected() != 1 ) {
+		error = "Select exactly one convex brush first.";
+		return false;
+	}
+	path = GlobalSelectionSystem().ultimateSelected().path();
+	if ( !Node_isBrush( path.top() ) ) {
+		error = "The selection is not a brush.\nSelect a single convex brush.";
+		return false;
+	}
+	if ( path.size() < 2 || Node_getTraversable( path.parent() ) == nullptr ) {
+		error = "The selected brush has no parent to put the chunks into.";
+		return false;
+	}
+	return true;
+}
+
+inline int thinnestAxis( const AABB& bounds ){
+	int axis = 0;
+	for ( int i = 1; i < 3; ++i )
+		if ( bounds.extents[i] < bounds.extents[axis] )
+			axis = i;
+	return axis;
+}
+
+struct ChunkOptions
+{
+	bool group = true;       ///< put the chunks into a new func_group
+	bool detail = false;     ///< mark the chunks as detail
+	bool selectAfter = true;
+};
+
+struct ChunkSummary
+{
+	int chunks = 0;
+	int faces = 0;
+	std::string note;
+};
+
+/// Picks the shader for the faces of a cell that the fracture created.
+using CutShaderFn = std::function<std::string( const fracture::Cell& )>;
+
+/// Replaces the brush at \p path with one brush per cell, as a single undo step. Faces that came from the original
+/// brush keep its shader, texdef and contents; new faces get \p cutShader.
+inline void replaceWithChunks( const char* undoName, const scene::Path& path, const std::vector<SourceFace>& source,
+                               const fracture::Result& result, const ChunkOptions& options,
+                               const CutShaderFn& cutShader, ChunkSummary& summary ){
+	bool sourceIsDetail = false;
+	for ( const SourceFace& face : source )
+		sourceIsDetail |= ( face.contents & BRUSH_DETAIL_MASK ) != 0;
+	const int detail = ( sourceIsDetail || options.detail ) ? int( BRUSH_DETAIL_MASK ) : 0;
+
+	UndoableCommand undo( undoName );
+
+	texdef_t cutTexdef;
+	cutTexdef.scale[0] = cutTexdef.scale[1] = defaultTexdefScale();
+
+	const scene::Path parentPath = chunkParent( path, options.group, summary.note );
+	scene::Node& parent = parentPath.top();
+	std::vector<scene::Node*> chunks;
+	for ( const fracture::Cell& cell : result.cells ) {
+		NodeSmartReference brush( GlobalBrushCreator().createBrush() );
+		const std::string shader = cutShader( cell );
+		for ( const fracture::CellFace& face : cell.faces ) {
+			bool added;
+			if ( face.source >= 0 ) {
+				const SourceFace& original = source[face.source];
+				added = addFace( brush, face, original.shader, original.texdef, original.contents | detail );
+			}
+			else
+				added = addFace( brush, face, shader, cutTexdef, detail );
+			if ( added )
+				++summary.faces;
+			else
+				globalErrorStream() << "SplitBrush: skipped a degenerate face\n";
+		}
+		Node_getTraversable( parent )->insert( brush );
+		chunks.push_back( &brush.get() );
+		++summary.chunks;
+	}
+
+	GlobalSelectionSystem().setSelectedAll( false );
+	Path_deleteTop( path );
+	if ( options.selectAfter )
+		selectChunks( parentPath, chunks );
+	SceneChangeNotify();
+}
+
+/// The most common shader on the brush, ties going to the first one.
+inline std::string mostCommonShader( const std::vector<SourceFace>& faces ){
+	std::vector<std::pair<std::string, int>> counts;
+	for ( const SourceFace& face : faces ) {
+		auto it = std::find_if( counts.begin(), counts.end(), [&]( const auto& c ){ return c.first == face.shader; } );
+		if ( it == counts.end() )
+			counts.push_back( { face.shader, 1 } );
+		else
+			++it->second;
+	}
+	std::string best;
+	int bestCount = 0;
+	for ( const auto& c : counts )
+		if ( c.second > bestCount ) {
+			bestCount = c.second;
+			best = c.first;
+		}
+	return best;
 }
 
 } // namespace voronoi_common

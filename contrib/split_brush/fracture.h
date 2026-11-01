@@ -115,4 +115,18 @@ struct Params3D {
 /// Cell faces come back with source = index into \p planes, or -1 for the new cut faces. Cell::offset / frontFace are unused.
 bool fractureBrush3D( const std::vector<Plane>& planes, const Params3D& params, Result& result, const char*& error );
 
+// ---------------------------------------------------------------------------
+// Regular subdivision into a grid of prisms along a wall axis.
+// ---------------------------------------------------------------------------
+
+struct SubdivideParams {
+	int axis = 1;               ///< wall axis: cells are prisms along it, so it is never divided
+	int divisions[3] = { 1, 1, 1 };   ///< cells along each axis (the wall axis entry is ignored)
+	double gap = 0;             ///< every cell is pulled in by this much from each neighbouring cell; outer faces stay put
+};
+
+/// Splits the convex brush into an even grid over the bounds of its footprint. Cells that miss the brush are dropped.
+/// Face sources / labels are the same as for the other fracture calls.
+bool subdivideBrush( const std::vector<Plane>& planes, const SubdivideParams& params, Result& result, const char*& error );
+
 } // namespace fracture

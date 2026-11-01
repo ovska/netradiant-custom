@@ -1,0 +1,6 @@
+; split_brush.def : Declares the module parameters for the DLL.
+
+LIBRARY      "SPLIT_BRUSH"
+
+EXPORTS
+	Radiant_RegisterModules @1
