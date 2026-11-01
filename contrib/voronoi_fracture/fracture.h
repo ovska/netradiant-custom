@@ -94,4 +94,25 @@ bool buildFaces( const std::vector<Plane>& planes, std::vector<Face3>& out );
 /// Fractures the convex brush bounded by \p planes. Returns false (with \p error set) if the input is unusable.
 bool fractureBrush( const std::vector<Plane>& planes, const Params& params, Result& result, const char*& error );
 
+// ---------------------------------------------------------------------------
+// Full 3D Voronoi: seeds fill the volume of the brush, cells are arbitrary convex shards.
+// ---------------------------------------------------------------------------
+
+enum class Distribution { Uniform, OriginWeighted };
+
+struct Params3D {
+	int count = 30;
+	Distribution distribution = Distribution::OriginWeighted;
+	Vec3 origin;                ///< centre of the density gradient (OriginWeighted only)
+	double spacingCenter = 1.0; ///< relative minimum seed spacing at the origin
+	double spacingEdge = 3.0;   ///< relative minimum seed spacing at the effect radius
+	double radius = 0;          ///< effect radius, 0 = reach the farthest corner of the brush
+	int lloyd = 0;              ///< relaxation passes (Uniform and OriginWeighted)
+	uint32_t randomSeed = 1;
+	double gap = 0;             ///< every cell is pulled in by this much from each neighbouring cell; outer faces stay put
+};
+
+/// Cell faces come back with source = index into \p planes, or -1 for the new cut faces. Cell::offset / frontFace are unused.
+bool fractureBrush3D( const std::vector<Plane>& planes, const Params3D& params, Result& result, const char*& error );
+
 } // namespace fracture

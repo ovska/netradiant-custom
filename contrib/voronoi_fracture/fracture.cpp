@@ -305,10 +305,32 @@ void compact( BuiltCell& c ){
 }
 
 struct CellContext {
-	int axis, a, b;
-	std::vector<P2> seeds;
+	int axis, a, b;   // axis is -1 when the seeds are fully three dimensional; a, b span the wall plane otherwise
+	std::vector<Vec3> seeds;
 	std::vector<std::vector<int>> neighbours;   // per seed, nearest first
 };
+
+// Distance between two seeds. For wall (2D) fracturing the wall axis is ignored, since bisectors are parallel to it.
+double separation( const CellContext& ctx, const Vec3& p, const Vec3& q ){
+	Vec3 d = q - p;
+	if ( ctx.axis >= 0 )
+		d[ctx.axis] = 0;
+	return length( d );
+}
+
+void sortNeighbours( CellContext& ctx ){
+	const int n = int( ctx.seeds.size() );
+	ctx.neighbours.assign( n, {} );
+	for ( int i = 0; i < n; ++i ) {
+		std::vector<std::pair<double, int>> sorted;
+		for ( int j = 0; j < n; ++j )
+			if ( j != i )
+				sorted.push_back( { separation( ctx, ctx.seeds[i], ctx.seeds[j] ), j } );
+		std::sort( sorted.begin(), sorted.end() );
+		for ( const auto& entry : sorted )
+			ctx.neighbours[i].push_back( entry.second );
+	}
+}
 
 bool buildCell( const CellContext& ctx, int seed, const std::vector<Plane>& base, BuiltCell& cell ){
 	cell.planes = base;
@@ -319,24 +341,25 @@ bool buildCell( const CellContext& ctx, int seed, const std::vector<Plane>& base
 		return false;
 	compact( cell );
 
-	const P2& s = ctx.seeds[seed];
+	const Vec3 s = ctx.seeds[seed];
 	for ( int other : ctx.neighbours[seed] ) {
-		const double dx = ctx.seeds[other].x - s.x, dy = ctx.seeds[other].y - s.y;
-		const double len = std::hypot( dx, dy );
+		Vec3 delta = ctx.seeds[other] - s;
+		if ( ctx.axis >= 0 )
+			delta[ctx.axis] = 0;
+		const double len = length( delta );
 		if ( len < 1e-6 )
 			continue;
 
 		double reach = 0;
 		for ( const Face3& f : cell.faces )
 			for ( const Vec3& v : f.poly )
-				reach = std::max( reach, std::hypot( v[ctx.a] - s.x, v[ctx.b] - s.y ) );
+				reach = std::max( reach, separation( ctx, s, v ) );
 		if ( 0.5 * len > reach + kEps )
 			break;   // neighbours are sorted by distance: none of the remaining ones can cut the cell
 
 		Plane bisector;
-		bisector.n[ctx.a] = dx / len;
-		bisector.n[ctx.b] = dy / len;
-		bisector.d = bisector.n[ctx.a] * ( s.x + ctx.seeds[other].x ) * 0.5 + bisector.n[ctx.b] * ( s.y + ctx.seeds[other].y ) * 0.5;
+		bisector.n = delta * ( 1.0 / len );
+		bisector.d = dot( bisector.n, ( s + ctx.seeds[other] ) * 0.5 );
 
 		bool cuts = false;
 		for ( const Face3& f : cell.faces )
@@ -494,27 +517,25 @@ bool fractureBrush( const std::vector<Plane>& planes, const Params& params, Resu
 	density.atCenter = std::max( params.spacingCenter, 0.01 );
 	density.atEdge = std::max( params.spacingEdge, 0.01 );
 
-	ctx.seeds = placeSeeds( footprint, density, params.count, params.randomSeed );
+	std::vector<P2> seeds2d = placeSeeds( footprint, density, params.count, params.randomSeed );
 	for ( int i = 0; i < params.lloyd; ++i )
-		lloydPass( footprint, ctx.seeds );
+		lloydPass( footprint, seeds2d );
 	result.seedsRequested = params.count;
-	result.seedsPlaced = int( ctx.seeds.size() );
-	if ( ctx.seeds.empty() ) {
+	result.seedsPlaced = int( seeds2d.size() );
+	if ( seeds2d.empty() ) {
 		error = "Could not place any seed points.";
 		return false;
 	}
 
-	const int n = int( ctx.seeds.size() );
-	ctx.neighbours.resize( n );
-	for ( int i = 0; i < n; ++i ) {
-		std::vector<std::pair<double, int>> sorted;
-		for ( int j = 0; j < n; ++j )
-			if ( j != i )
-				sorted.push_back( { dist2( ctx.seeds[i], ctx.seeds[j] ), j } );
-		std::sort( sorted.begin(), sorted.end() );
-		for ( const auto& s : sorted )
-			ctx.neighbours[i].push_back( s.second );
+	const int n = int( seeds2d.size() );
+	for ( const P2& p : seeds2d ) {
+		Vec3 seed;
+		seed[ctx.a] = p.x;
+		seed[ctx.b] = p.y;
+		seed[ctx.axis] = params.center[ctx.axis];
+		ctx.seeds.push_back( seed );
 	}
+	sortNeighbours( ctx );
 
 	Vec3 sideDir;
 	sideDir[ctx.axis] = params.side < 0 ? -1 : 1;
@@ -528,7 +549,7 @@ bool fractureBrush( const std::vector<Plane>& planes, const Params& params, Resu
 		const double tiltDraw = offsetRng.next();
 		const double tiltAngle = offsetRng.next() * 2 * kPi;
 
-		const P2& s = ctx.seeds[i];
+		const P2& s = seeds2d[i];
 		const double distToCenter = dist2( s, center );
 		if ( params.holeRadius > 0 && distToCenter < params.holeRadius ) {
 			++result.skippedHole;
@@ -600,6 +621,188 @@ bool fractureBrush( const std::vector<Plane>& planes, const Params& params, Resu
 
 	if ( result.cells.empty() ) {
 		error = "Every chunk was empty or removed.";
+		return false;
+	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Full 3D
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+bool insideBrush( const std::vector<Plane>& planes, const Vec3& p ){
+	for ( const Plane& plane : planes )
+		if ( dot( plane.n, p ) - plane.d > 0 )
+			return false;
+	return true;
+}
+
+struct Density3 {
+	Vec3 center;
+	double radius, atCenter, atEdge;
+	double spacing( const Vec3& p ) const {
+		const double s = smoothstep( length( p - center ) / radius );
+		return atCenter + ( atEdge - atCenter ) * s;
+	}
+};
+
+struct Box {
+	Vec3 lo, hi;
+};
+
+std::vector<Vec3> dartThrow3D( const std::vector<Plane>& planes, const Box& box, const Density3& density,
+                               double k, int count, uint32_t seed ){
+	Rng rng( seed );
+	std::vector<Vec3> pts;
+	std::vector<double> spacing;
+	const int maxAttempts = 60 * count + 600;
+	for ( int attempt = 0; attempt < maxAttempts && int( pts.size() ) < count; ++attempt ) {
+		const Vec3 p( rng.range( box.lo[0], box.hi[0] ), rng.range( box.lo[1], box.hi[1] ), rng.range( box.lo[2], box.hi[2] ) );
+		if ( !insideBrush( planes, p ) )
+			continue;
+		const double sp = density.spacing( p ) * k;
+		bool ok = true;
+		for ( size_t i = 0; i < pts.size() && ok; ++i )
+			ok = length( p - pts[i] ) >= 0.5 * ( sp + spacing[i] );
+		if ( ok ) {
+			pts.push_back( p );
+			spacing.push_back( sp );
+		}
+	}
+	return pts;
+}
+
+std::vector<Vec3> placeSeeds3D( const std::vector<Plane>& planes, const Box& box, double brushVolume,
+                                const Density3& density, int count, uint32_t seed ){
+	const double base = std::cbrt( brushVolume / count );
+	const double minRel = std::min( density.atCenter, density.atEdge );
+	double lo = 0, hi = 3 * base / minRel;
+	std::vector<Vec3> top = dartThrow3D( planes, box, density, hi, count, seed );
+	if ( int( top.size() ) == count )
+		return top;
+	for ( int i = 0; i < 14; ++i ) {
+		const double mid = 0.5 * ( lo + hi );
+		if ( int( dartThrow3D( planes, box, density, mid, count, seed ).size() ) == count )
+			lo = mid;
+		else
+			hi = mid;
+	}
+	return dartThrow3D( planes, box, density, lo, count, seed );
+}
+
+// Volume weighted centroid of a convex cell, from tetrahedra against \p ref.
+bool centroid( const BuiltCell& cell, const Vec3& ref, Vec3& out ){
+	double total = 0;
+	Vec3 sum;
+	for ( const Face3& f : cell.faces )
+		for ( size_t i = 1; i + 1 < f.poly.size(); ++i ) {
+			const Vec3 a = f.poly[0] - ref, b = f.poly[i] - ref, c = f.poly[i + 1] - ref;
+			const double v = dot( a, cross( b, c ) ) / 6.0;
+			total += v;
+			sum = sum + ( a + b + c ) * ( v / 4.0 );
+		}
+	if ( total < kMinVolume )
+		return false;
+	out = ref + sum * ( 1.0 / total );
+	return true;
+}
+
+} // namespace
+
+bool fractureBrush3D( const std::vector<Plane>& planes, const Params3D& params, Result& result, const char*& error ){
+	result = Result();
+	error = nullptr;
+	if ( params.count < 1 ) {
+		error = "Invalid fracture parameters.";
+		return false;
+	}
+
+	std::vector<Face3> brushFaces;
+	if ( !buildFaces( planes, brushFaces ) ) {
+		error = "The selected brush has no valid volume.";
+		return false;
+	}
+	Box box{ brushFaces[0].poly[0], brushFaces[0].poly[0] };
+	for ( const Face3& f : brushFaces )
+		for ( const Vec3& v : f.poly )
+			for ( int i = 0; i < 3; ++i ) {
+				box.lo[i] = std::min( box.lo[i], v[i] );
+				box.hi[i] = std::max( box.hi[i], v[i] );
+			}
+	const double brushVolume = volume( brushFaces );
+
+	Density3 density;
+	density.center = params.origin;
+	density.radius = params.radius;
+	if ( density.radius <= 0 )
+		for ( const Face3& f : brushFaces )
+			for ( const Vec3& v : f.poly )
+				density.radius = std::max( density.radius, length( v - params.origin ) );
+	if ( density.radius < 1e-3 )
+		density.radius = 1;
+	result.radius = density.radius;
+	if ( params.distribution == Distribution::Uniform ) {
+		density.atCenter = density.atEdge = 1;
+	}
+	else {
+		density.atCenter = std::max( params.spacingCenter, 0.01 );
+		density.atEdge = std::max( params.spacingEdge, 0.01 );
+	}
+
+	CellContext ctx;
+	ctx.axis = -1;
+	ctx.a = ctx.b = 0;
+	ctx.seeds = placeSeeds3D( planes, box, brushVolume, density, params.count, params.randomSeed );
+	result.seedsRequested = params.count;
+	result.seedsPlaced = int( ctx.seeds.size() );
+	if ( ctx.seeds.empty() ) {
+		error = "Could not place any seed points.";
+		return false;
+	}
+
+	// Lloyd: every seed moves to the centroid of its own cell. The cell is part of the brush, so the centroid is too.
+	for ( int pass = 0; pass < params.lloyd; ++pass ) {
+		sortNeighbours( ctx );
+		std::vector<Vec3> moved = ctx.seeds;
+		BuiltCell cell;
+		for ( size_t i = 0; i < ctx.seeds.size(); ++i ) {
+			Vec3 c;
+			if ( buildCell( ctx, int( i ), planes, cell ) && centroid( cell, ctx.seeds[i], c ) )
+				moved[i] = c;
+		}
+		ctx.seeds = moved;
+	}
+	sortNeighbours( ctx );
+
+	for ( int i = 0; i < int( ctx.seeds.size() ); ++i ) {
+		BuiltCell cell;
+		if ( !buildCell( ctx, i, planes, cell ) ) {
+			++result.skippedEmpty;
+			continue;
+		}
+		if ( params.gap > 0 ) {
+			// Inset only the planes shared with neighbouring cells; the brush's own faces stay where they are.
+			for ( size_t k = 0; k < cell.planes.size(); ++k )
+				if ( cell.labels[k] < 0 )
+					cell.planes[k].d -= params.gap;
+			if ( !buildFaces( cell.planes, cell.faces ) ) {
+				++result.skippedEmpty;
+				continue;
+			}
+			compact( cell );
+			if ( volume( cell.faces ) <= kMinVolume ) {
+				++result.skippedEmpty;
+				continue;
+			}
+		}
+		result.cells.push_back( toCell( cell, i, -1, false ) );
+	}
+
+	if ( result.cells.empty() ) {
+		error = "Every chunk was empty (is the gap larger than the chunks?).";
 		return false;
 	}
 	return true;

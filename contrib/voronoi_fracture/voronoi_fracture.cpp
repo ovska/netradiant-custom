@@ -36,6 +36,7 @@
 #include "modulesystem/moduleregistry.h"
 
 #include "fracture.h"
+#include "plugin_common.h"
 
 namespace voronoi_fracture
 {
@@ -59,7 +60,7 @@ const char* getCommandTitleList(){
 	return "";
 }
 
-static const unsigned int BRUSH_DETAIL_MASK = 1u << 27;
+using namespace voronoi_common;
 
 // Everything the dialog edits. Static so the values survive closing and reopening the dialog.
 struct Settings
@@ -118,59 +119,6 @@ static int thinnestAxis( const AABB& bounds ){
 	return axis;
 }
 
-struct SourceFace
-{
-	fracture::Plane plane;
-	std::string shader;
-	texdef_t texdef;
-	int contents = 0;
-};
-
-static fracture::Vec3 toVec( const DoubleVector3& v ){
-	return fracture::Vec3( v[0], v[1], v[2] );
-}
-
-static std::vector<SourceFace> readFaces( scene::Node& brush ){
-	std::vector<SourceFace> faces;
-	auto collect = [&]( const _QERFaceData& data ) mutable {
-		SourceFace face;
-		face.plane = fracture::planeFromPoints( toVec( data.m_p0 ), toVec( data.m_p1 ), toVec( data.m_p2 ) );
-		face.shader = data.m_shader;
-		face.texdef = data.m_texdef;
-		face.contents = data.contents;
-		faces.push_back( face );
-	};
-	GlobalBrushCreator().Brush_forEachFace( brush, makeCallback( collect ) );
-	return faces;
-}
-
-static void setPoint( DoubleVector3& out, const fracture::Vec3& in ){
-	out[0] = in[0];
-	out[1] = in[1];
-	out[2] = in[2];
-}
-
-static bool addFace( scene::Node& brush, const fracture::CellFace& face, const std::string& shader,
-                     const texdef_t& texdef, int contents ){
-	fracture::Vec3 p0, p1, p2;
-	if ( !fracture::polygonPlanePoints( face.poly, p0, p1, p2 ) )
-		return false;
-	_QERFaceData data;
-	setPoint( data.m_p0, p0 );
-	setPoint( data.m_p1, p1 );
-	setPoint( data.m_p2, p2 );
-	data.m_shader = shader.c_str();
-	data.m_texdef = texdef;
-	data.contents = contents;
-	return GlobalBrushCreator().Brush_addFace( brush, data );
-}
-
-static float defaultTexdefScale(){
-	const char* value = GlobalRadiant().getGameDescriptionKeyValue( "default_scale" );
-	const float scale = string_empty( value ) ? 0.f : float( std::atof( value ) );
-	return scale != 0.f ? scale : 0.5f;
-}
-
 struct FractureSummary
 {
 	int chunks = 0;
@@ -188,21 +136,8 @@ static bool fractureSelection( const Settings& s, FractureSummary& summary, std:
 		return false;
 	}
 
-	switch ( GlobalBrushCreator().getFormat() )
-	{
-	case eBrushTypeQuake:
-	case eBrushTypeQuake2:
-	case eBrushTypeQuake3:
-		break;
-	case eBrushTypeQuake2BP:
-	case eBrushTypeQuake3BP:
-		// The plugin interface exchanges plain texdefs only, so brush primitive mappings can't be carried over.
-		summary.note = "Brush primitives: the original texture alignment can't be preserved.";
-		break;
-	default:
-		error = "This brush format is not supported (Valve 220, Doom 3 and Quake 4 brushes).";
+	if ( !checkBrushFormat( summary.note, error ) )
 		return false;
-	}
 
 	const std::vector<SourceFace> source = readFaces( path.top() );
 	if ( source.size() < 4 ) {
@@ -289,13 +224,7 @@ static bool fractureSelection( const Settings& s, FractureSummary& summary, std:
 	Path_deleteTop( path );
 
 	if ( s.selectAfter ) {
-		scene::Path chunkPath( path );
-		chunkPath.pop();
-		for ( scene::Node* chunk : chunks ) {
-			chunkPath.push( makeReference( *chunk ) );
-			selectPath( chunkPath, true );
-			chunkPath.pop();
-		}
+		selectChunks( path, chunks );
 	}
 	SceneChangeNotify();
 

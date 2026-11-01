@@ -448,6 +448,7 @@ binaries-radiant-plugins: \
 	$(INSTALLDIR)/plugins/meshtex.$(DLL) \
 	$(INSTALLDIR)/plugins/terrain_generator.$(DLL) \
 	$(INSTALLDIR)/plugins/voronoi_fracture.$(DLL) \
+	$(INSTALLDIR)/plugins/voronoi_fracture_3d.$(DLL) \
 
 .PHONY: binaries-radiant
 binaries-radiant-core: \
@@ -1200,6 +1201,12 @@ $(INSTALLDIR)/plugins/voronoi_fracture.$(DLL): LIBS_EXTRA := $(LIBS_GLIB) $(LIBS
 $(INSTALLDIR)/plugins/voronoi_fracture.$(DLL): CPPFLAGS_EXTRA := $(CPPFLAGS_GLIB) $(CPPFLAGS_QTWIDGETS) -Ilibs -Iinclude
 $(INSTALLDIR)/plugins/voronoi_fracture.$(DLL): \
 	contrib/voronoi_fracture/voronoi_fracture.o \
+	contrib/voronoi_fracture/fracture.o \
+
+$(INSTALLDIR)/plugins/voronoi_fracture_3d.$(DLL): LIBS_EXTRA := $(LIBS_GLIB) $(LIBS_QTWIDGETS)
+$(INSTALLDIR)/plugins/voronoi_fracture_3d.$(DLL): CPPFLAGS_EXTRA := $(CPPFLAGS_GLIB) $(CPPFLAGS_QTWIDGETS) -Ilibs -Iinclude
+$(INSTALLDIR)/plugins/voronoi_fracture_3d.$(DLL): \
+	contrib/voronoi_fracture_3d/voronoi_fracture_3d.o \
 	contrib/voronoi_fracture/fracture.o \
 
 $(INSTALLDIR)/qdata3.$(EXE): LIBS_EXTRA := $(LIBS_XML)

@@ -77,6 +77,30 @@ int main(){
 		checkResult(hex,r,"hex chamfer",true,vol);
 		p.amplitude=3; p.tiltDegrees=4; Result r3; CHECK(fractureBrush(hex,p,r3,err),"hex offset"); checkResult(hex,r3,"hex offset",false,vol);
 	}
+	{
+		// Full 3D fracture: volume must be conserved with no gap, shrink with a gap, and cells must stay convex.
+		auto cube=boxPlanes(Vec3(-64,-64,-64),Vec3(64,64,64));
+		const double cubeVol=128.0*128*128;
+		for(int dist=0;dist<2;++dist){
+			Params3D q; q.count=40; q.distribution=dist?Distribution::Uniform:Distribution::OriginWeighted; q.origin=Vec3(20,-10,30); q.lloyd=dist?1:0;
+			Result r; CHECK(fractureBrush3D(cube,q,r,err),"3d fail %s",err?err:"");
+			char nm[40]; snprintf(nm,40,"3d cube %s",dist?"uniform+lloyd":"origin");
+			checkResult(cube,r,nm,true,cubeVol);
+			Result r2; fractureBrush3D(cube,q,r2,err); CHECK(r2.cells.size()==r.cells.size() && cellVolume(r2.cells[0])==cellVolume(r.cells[0]),"3d nondeterministic");
+			if(!dist){ // density gradient: cells near the origin should be smaller than far ones
+				double nearV=1e18,farV=0; for(auto&c:r.cells){ double v=cellVolume(c); nearV=std::min(nearV,v); farV=std::max(farV,v);} printf("3d volume range %.0f .. %.0f\n",nearV,farV); CHECK(farV>2*nearV,"no gradient");
+			}
+		}
+		Params3D g; g.count=30; g.gap=2; Result rg; CHECK(fractureBrush3D(cube,g,rg,err),"3d gap");
+		double tot=0; for(auto&c:rg.cells) tot+=cellVolume(c); printf("3d gap volume %.0f of %.0f\n",tot,cubeVol); CHECK(tot<cubeVol*0.99 && tot>cubeVol*0.5,"gap volume");
+		// outer faces must not move: max extent still reaches the cube boundary
+		double maxX=-1e9; for(auto&c:rg.cells)for(auto&f:c.faces)for(auto&v:f.poly)maxX=std::max(maxX,v[0]); CHECK(std::fabs(maxX-64)<1e-6,"outer face moved %f",maxX);
+		// non-box, 100 seeds
+		std::vector<Plane> hex; for(int i=0;i<6;++i){ double a=i*3.14159265358979/3; Plane p; p.n=Vec3(cos(a),sin(a),0); p.d=64; hex.push_back(p);} Plane t; t.n=Vec3(0,0,1); t.d=40; hex.push_back(t); Plane b; b.n=Vec3(0,0,-1); b.d=40; hex.push_back(b);
+		Params3D h; h.count=100; h.lloyd=2; Result one; Params3D o; o.count=1; fractureBrush3D(hex,o,one,err); double hv=cellVolume(one.cells[0]);
+		Result rh; CHECK(fractureBrush3D(hex,h,rh,err),"3d hex"); checkResult(hex,rh,"3d hex100",true,hv);
+		Params3D huge; huge.gap=500; Result rz; CHECK(!fractureBrush3D(cube,huge,rz,err),"huge gap should fail");
+	}
 	printf(fails?"%d FAILURES\n":"all ok\n",fails);
 	return fails?1:0;
 }
