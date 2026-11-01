@@ -1,0 +1,82 @@
+// Standalone checks for fracture.cpp (volume conservation, plane orientation, convexity, offsets).
+// Not part of the plugin build. Run with:
+//   c++ -std=c++17 -O1 -I. contrib/voronoi_fracture/fracture_test.cpp contrib/voronoi_fracture/fracture.cpp -o /tmp/fracture_test && /tmp/fracture_test
+#include "fracture.h"
+#include <cstdio>
+#include <cmath>
+#include <cstdlib>
+using namespace fracture;
+
+static double cellVolume(const Cell& c){
+	double v=0;
+	for(auto& f:c.faces){ Vec3 A; for(size_t i=1;i+1<f.poly.size();++i) A=A+cross(f.poly[i]-f.poly[0],f.poly[i+1]-f.poly[0])*0.5; v+=dot(f.poly[0],A);} return v/3;
+}
+static std::vector<Plane> boxPlanes(Vec3 lo, Vec3 hi){
+	std::vector<Plane> p;
+	for(int a=0;a<3;++a){ Plane m; m.n[a]=-1; m.d=-lo[a]; Plane M; M.n[a]=1; M.d=hi[a]; p.push_back(M); p.push_back(m);} return p;
+}
+static int fails=0;
+#define CHECK(c,...) do{ if(!(c)){ printf("FAIL: " __VA_ARGS__); printf("\n"); ++fails; } }while(0)
+
+static void checkResult(const std::vector<Plane>& brush, const Result& r, const char* name, bool expectFullVolume, double brushVol){
+	double total=0; int faces=0;
+	for(auto& c: r.cells){
+		total+=cellVolume(c); faces+=c.faces.size();
+		for(auto& f: c.faces){
+			// radiant roundtrip
+			Vec3 a,b,d; CHECK(polygonPlanePoints(f.poly,a,b,d),"%s: plane points",name);
+			Plane rp=planeFromPoints(a,b,d);
+			CHECK(dot(rp.n,f.plane.n)>0.9999,"%s: normal flipped/mismatch %f",name,dot(rp.n,f.plane.n));
+			CHECK(std::fabs(rp.d-f.plane.d)<0.01 || dot(rp.n,f.plane.n)<0.9999,"%s: d mismatch %f vs %f",name,rp.d,f.plane.d);
+			for(auto& g: c.faces) for(auto& v: g.poly) CHECK(dot(f.plane.n,v)-f.plane.d<0.01,"%s: nonconvex",name);
+		}
+		CHECK(c.faces.size()>=4 && c.faces.size()<=20,"%s: face count %zu",name,c.faces.size());
+	}
+	printf("%s: cells=%zu placed=%d/%d avg faces=%.2f volume=%.1f (brush %.1f) R=%.1f skippedEmpty=%d\n",name,r.cells.size(),r.seedsPlaced,r.seedsRequested,(double)faces/r.cells.size(),total,brushVol,r.radius,r.skippedEmpty);
+	if(expectFullVolume) CHECK(std::fabs(total-brushVol)<brushVol*1e-6,"%s: volume not conserved",name);
+}
+
+int main(){
+	const char* err;
+	{
+		auto box=boxPlanes(Vec3(-64,-8,-64),Vec3(64,8,64));
+		Params p; p.axis=1; p.count=30; p.center=Vec3(0,0,0);
+		Result r; CHECK(fractureBrush(box,p,r,err),"box fail %s",err?err:"");
+		checkResult(box,r,"box plain",true,128*16*128);
+		// determinism
+		Result r2; fractureBrush(box,p,r2,err);
+		CHECK(r2.cells.size()==r.cells.size() && cellVolume(r2.cells[0])==cellVolume(r.cells[0]),"nondeterministic");
+		p.lloyd=2; Result rl; fractureBrush(box,p,rl,err); checkResult(box,rl,"box lloyd",true,128*16*128);
+		for(int n:{2,5,100,300}){ p.lloyd=0; p.count=n; Result rn; CHECK(fractureBrush(box,p,rn,err),"n=%d",n); char nm[32]; snprintf(nm,32,"box n=%d",n); checkResult(box,rn,nm,true,128*16*128);}
+	}
+	{
+		auto box=boxPlanes(Vec3(-64,-8,-64),Vec3(64,8,64));
+		Params p; p.axis=1; p.side=1; p.count=40; p.amplitude=6; p.jitter=0.3; p.tiltDegrees=5; p.minThickness=8;
+		Result r; CHECK(fractureBrush(box,p,r,err),"crater fail");
+		checkResult(box,r,"box crater",false,128*16*128);
+		int moved=0; for(auto&c:r.cells){ if(c.offset)++moved; CHECK(c.frontFace>=0,"no front"); Vec3 s; s[1]=1; double lo=1e9,hi=-1e9; for(auto&f:c.faces)for(auto&v:f.poly){lo=std::min(lo,v[1]);hi=std::max(hi,v[1]);} CHECK(hi-lo>=8-1e-3,"thin chunk %f",hi-lo);} printf("moved=%d\n",moved);
+		p.amplitude=100; Result rc; fractureBrush(box,p,rc,err); // clamp case
+		for(auto&c:rc.cells){ double lo=1e9,hi=-1e9; for(auto&f:c.faces)for(auto&v:f.poly){lo=std::min(lo,v[1]);hi=std::max(hi,v[1]);} CHECK(hi-lo>=8-1e-3,"clamp thin %f",hi-lo);} 
+		p.bulge=true; p.amplitude=10; p.tiltDegrees=0; Result rb; CHECK(fractureBrush(box,p,rb,err),"bulge"); 
+		double maxY=-1e9; for(auto&c:rb.cells)for(auto&f:c.faces)for(auto&v:f.poly)maxY=std::max(maxY,v[1]); printf("bulge max y=%.2f\n",maxY); CHECK(maxY>8.5,"no bulge");
+		p.holeRadius=30; Result rh; fractureBrush(box,p,rh,err); printf("hole skipped=%d\n",rh.skippedHole); CHECK(rh.skippedHole>0,"no hole");
+		// negative side
+		p.side=-1; p.bulge=false; Result rn; CHECK(fractureBrush(box,p,rn,err),"neg side");
+		double minY=1e9; for(auto&c:rn.cells)for(auto&f:c.faces)for(auto&v:f.poly)minY=std::min(minY,v[1]);
+		printf("neg side min y=%.2f\n",minY);
+	}
+	{
+		// Non-box: hexagonal prism along Z with a chamfered top, plus wall axis Z
+		std::vector<Plane> hex;
+		for(int i=0;i<6;++i){ double a=i*3.14159265358979/3; Plane p; p.n=Vec3(cos(a),sin(a),0); p.d=64; hex.push_back(p);} 
+		Plane t; t.n=Vec3(0,0,1); t.d=8; hex.push_back(t); Plane b; b.n=Vec3(0,0,-1); b.d=8; hex.push_back(b);
+		Plane ch; double q=std::sqrt(0.5); ch.n=Vec3(q,0,q); ch.d=64*q+8*q-6; hex.push_back(ch);
+		Params p; p.axis=2; p.count=1; Result one; CHECK(fractureBrush(hex,p,one,err),"hex one");
+		double vol=cellVolume(one.cells[0]);
+		p.count=25; p.center=Vec3(10,10,0); Result r; CHECK(fractureBrush(hex,p,r,err),"hex fail");
+		checkResult(hex,r,"hex chamfer",true,vol);
+		p.amplitude=3; p.tiltDegrees=4; Result r3; CHECK(fractureBrush(hex,p,r3,err),"hex offset"); checkResult(hex,r3,"hex offset",false,vol);
+	}
+	printf(fails?"%d FAILURES\n":"all ok\n",fails);
+	return fails?1:0;
+}

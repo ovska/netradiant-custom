@@ -447,6 +447,7 @@ binaries-radiant-plugins: \
 	$(INSTALLDIR)/plugins/ufoaiplug.$(DLL) \
 	$(INSTALLDIR)/plugins/meshtex.$(DLL) \
 	$(INSTALLDIR)/plugins/terrain_generator.$(DLL) \
+	$(INSTALLDIR)/plugins/voronoi_fracture.$(DLL) \
 
 .PHONY: binaries-radiant
 binaries-radiant-core: \
@@ -1194,6 +1195,12 @@ $(INSTALLDIR)/plugins/terrain_generator.$(DLL): \
 	contrib/terrain_generator/noise.o \
 	contrib/terrain_generator/terrain_engine.o \
 	contrib/terrain_generator/brush_builder.o \
+
+$(INSTALLDIR)/plugins/voronoi_fracture.$(DLL): LIBS_EXTRA := $(LIBS_GLIB) $(LIBS_QTWIDGETS)
+$(INSTALLDIR)/plugins/voronoi_fracture.$(DLL): CPPFLAGS_EXTRA := $(CPPFLAGS_GLIB) $(CPPFLAGS_QTWIDGETS) -Ilibs -Iinclude
+$(INSTALLDIR)/plugins/voronoi_fracture.$(DLL): \
+	contrib/voronoi_fracture/voronoi_fracture.o \
+	contrib/voronoi_fracture/fracture.o \
 
 $(INSTALLDIR)/qdata3.$(EXE): LIBS_EXTRA := $(LIBS_XML)
 $(INSTALLDIR)/qdata3.$(EXE): CPPFLAGS_EXTRA := $(CPPFLAGS_XML) -Itools/quake2/common -Ilibs -Iinclude -Wno-format-overflow
