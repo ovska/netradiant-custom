@@ -179,6 +179,26 @@ TerrainMap generate_height_map( const BrushData& target, double step_x, double s
 				base_z = shape_height * ( 1.0 - t * t * ( 3.0 - 2.0 * t ) );
 				break;
 			}
+			case ShapeType::Island: {
+				// Radius warped by low frequency noise so the coastline is irregular, then a smooth dome
+				// that drops to a flat sea floor. Independent of the height noise settings.
+				const double warp = Perlin::noise( nx * 2.5 + std::fmod( seed_x, 64.0 ), ny * 2.5 + std::fmod( seed_y, 64.0 ) );
+				const double d = center_dist + 0.15 * warp;
+				const double t = std::clamp( ( d - 0.1 ) / 0.65, 0.0, 1.0 );
+				base_z = shape_height * ( 1.0 - t * t * ( 3.0 - 2.0 * t ) );
+				break;
+			}
+			case ShapeType::Canyon: {
+				// A winding channel with a flat floor and steep walls, cut into a plateau shape_height above the floor.
+				// The centreline wanders sideways along the channel; the phase comes from the random seed.
+				const double along = ( axis == Axis::X ) ? ny : nx;
+				const double centre = 0.5 + 0.12 * std::sin( along * 2.0 * std::numbers::pi * 1.25 + seed_x );
+				const double across = std::abs( na - centre );
+				constexpr double FLOOR_HALF = 0.06, RIM_HALF = 0.15;
+				const double t = std::clamp( ( across - FLOOR_HALF ) / ( RIM_HALF - FLOOR_HALF ), 0.0, 1.0 );
+				base_z = shape_height * t * t * ( 3.0 - 2.0 * t );
+				break;
+			}
 			default:
 				break;
 			}
