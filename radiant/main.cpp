@@ -88,6 +88,7 @@
 #include "error.h"
 
 #include <QApplication>
+#include "gtkutil/dialogwindow.h"
 #include "gtkutil/glwidget.h"
 
 void show_splash();
@@ -412,6 +413,8 @@ int main( int argc, char* argv[] ){
 	QCoreApplication::setAttribute( Qt::AA_UseHighDpiPixmaps );
 
 	QApplication qapplication( argc, argv );
+	DialogWindowEventFilter dialogWindowEventFilter;
+	qapplication.installEventFilter( &dialogWindowEventFilter );
 	setlocale( LC_NUMERIC, "C" );
 	qInstallMessageHandler( qute_messageHandler );
 	QCoreApplication::setOrganizationName( "QtRadiant" );

@@ -432,11 +432,11 @@ public:
 			{
 				const char* engine;
 #if defined( WIN32 )
-				engine = g_pGameDescription->getRequiredKeyValue( "engine_win32" );
+				engine = g_pGameDescription->getKeyValue( "engine_win32" );
 #elif defined( __linux__ ) || defined ( __FreeBSD__ )
-				engine = g_pGameDescription->getRequiredKeyValue( "engine_linux" );
+				engine = g_pGameDescription->getKeyValue( "engine_linux" );
 #elif defined( __APPLE__ )
-				engine = g_pGameDescription->getRequiredKeyValue( "engine_macos" );
+				engine = g_pGameDescription->getKeyValue( "engine_macos" );
 #else
 #error "unsupported platform"
 #endif
@@ -921,6 +921,7 @@ void create_edit_menu( QMenuBar *menubar ){
 	create_menu_item_with_mnemonic( menu, "&Expand Selection To Entities", "ExpandSelectionToEntities" );
 	create_menu_item_with_mnemonic( menu, "&Expand Selection To Layers", "ExpandSelectionToLayers" );
 	create_menu_item_with_mnemonic( menu, "Select Connected Entities", "SelectConnectedEntities" );
+	create_menu_item_with_mnemonic( menu, "Select Nearby Lights...", "SelectNearbyLights" );
 
 	menu->addSeparator();
 	create_menu_item_with_mnemonic( menu, "&Shortcuts...", "Shortcuts" );
@@ -958,6 +959,8 @@ void create_view_menu( QMenuBar *menubar, MainFrame::EViewStyle style ){
 		submenu->setTearOffEnabled( g_Layout_enableDetachableMenus.m_value );
 
 		create_menu_item_with_mnemonic( submenu, "Focus on Selected", "CameraFocusOnSelected" );
+		create_menu_item_with_mnemonic( submenu, "Focus Next Selected", "FocusNextSelected" );
+		create_menu_item_with_mnemonic( submenu, "Focus Previous Selected", "FocusPrevSelected" );
 		create_menu_item_with_mnemonic( submenu, "&Center", "CenterView" );
 		create_menu_item_with_mnemonic( submenu, "&Up Floor", "UpFloor" );
 		create_menu_item_with_mnemonic( submenu, "&Down Floor", "DownFloor" );

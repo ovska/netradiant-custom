@@ -663,6 +663,10 @@ int BSPMain( Args& args ){
 			keepModels = true;
 			Sys_Printf( "Leaving misc_model entities on map after compile\n" );
 		}
+		while ( args.takeArg( "-nosnowfall" ) ) {
+			Sys_Printf( "Skipping snowfall_region generation\n" );
+			noSnowfall = true;
+		}
 		while ( args.takeArg( "-nodetail" ) ) {
 			Sys_Printf( "Ignoring detail brushes\n" );
 			nodetail = true;

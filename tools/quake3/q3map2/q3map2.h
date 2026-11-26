@@ -1652,6 +1652,17 @@ bool                        PlaneEqual( const plane_t& p, const Plane3f& plane )
 void                        AddBrushBevels();
 EntityCompileParams         ParseEntityCompileParams( const entity_t& e, const entity_t *eparent, bool worldShadowGroup );
 
+/* snowfall.cpp: brushes made by the compiler itself */
+struct generatedSide_t
+{
+	Plane3 plane;
+	shaderInfo_t *shaderInfo;
+	Vector4 vecs[ 2 ];
+};
+void                        AddGeneratedBrush( entity_t& ent, const std::vector<generatedSide_t>& sides, int brushNum );
+void                        SnowfallAddRegion( const entity_t& e );
+void                        SnowfallGenerate();
+
 
 /* portals.c */
 bool                        PortalPassable( const portal_t *p );
@@ -2097,6 +2108,8 @@ inline bool noGridLighting;
 inline bool noTrace;
 inline bool noSurfaces;
 inline bool patchShadows;
+inline bool noAlphaShadow;
+inline bool noSnowfall;
 inline bool cpmaHack;
 
 inline bool deluxemap;

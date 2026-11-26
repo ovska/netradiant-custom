@@ -114,6 +114,10 @@ void RunThreadsOnIndividual( int workcnt, bool showpacifier, void ( *func )( int
 #include <thread>
 #include <mutex>
 
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
+
 std::mutex crit;
 static bool enter;
 
@@ -159,6 +163,36 @@ void RunThreadsOn( void ( *func )( int ) ){
 	{
 		threaded = true;
 
+#ifdef __APPLE__
+		// macOS worker stacks are too small for lightgrid samples and recursive VIS.
+		// Match the 8 MiB stack available to the main thread.
+		pthread_attr_t attributes;
+		if ( pthread_attr_init( &attributes ) != 0 )
+			Error( "pthread_attr_init failed" );
+		if ( pthread_attr_setstacksize( &attributes, 8 * 1024 * 1024 ) != 0 )
+			Error( "pthread_attr_setstacksize failed" );
+
+		struct ThreadData {
+			void ( *function )( int );
+			int index;
+		};
+		ThreadData data[MAX_THREADS];
+		pthread_t threads[MAX_THREADS];
+		for ( int i = 0; i < numthreads; ++i ) {
+			data[i] = { func, i };
+			if ( pthread_create( &threads[i], &attributes, []( void* argument ) -> void* {
+				auto& thread = *static_cast<ThreadData*>( argument );
+				thread.function( thread.index );
+				return nullptr;
+			}, &data[i] ) != 0 )
+				Error( "pthread_create failed" );
+		}
+		pthread_attr_destroy( &attributes );
+
+		for ( int i = 0; i < numthreads; ++i )
+			if ( pthread_join( threads[i], nullptr ) != 0 )
+				Error( "pthread_join failed" );
+#else
 		std::thread threads[MAX_THREADS];
 
 		for ( int i = 0; i < numthreads; ++i )
@@ -166,6 +200,7 @@ void RunThreadsOn( void ( *func )( int ) ){
 
 		for ( int i = 0; i < numthreads; ++i )
 			threads[i].join();
+#endif
 
 		threaded = false;
 	}

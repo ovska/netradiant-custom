@@ -51,6 +51,10 @@
 #include "grid.h"
 #include "map.h"
 #include "csg.h"
+#include "stringio.h"
+#include <QInputDialog>
+#include <algorithm>
+#include <limits>
 
 
 
@@ -1836,6 +1840,342 @@ void SelectConnectedEntities(){
 }
 
 
+/*
+   Cycle focus through selected items.
+   Each invocation moves the camera (and centers the 2D views) on the next selected item.
+   Selected faces are viewed head on; other items are viewed along the current camera direction.
+ */
+namespace
+{
+struct FocusTarget
+{
+	const void* key;
+	AABB bounds;
+	Vector3 normal;
+	bool hasNormal;
+};
+
+/// true if the given instance is a light entity (classname starting with "light", like q3map2 treats them)
+bool Instance_isLightEntity( scene::Instance& instance ){
+	const Entity* entity = Node_getEntity( instance.path().top() );
+	return entity != nullptr && string_equal_prefix_nocase( entity->getClassName(), "light" );
+}
+
+AABB Face_getBounds( const Face& face ){
+	AABB bounds;
+	for ( const WindingVertex& v : face.getWinding() )
+		aabb_extend_by_point_safe( bounds, Vector3( v.vertex ) );
+	return bounds;
+}
+
+/// selected faces, if any, take precedence over the brushes they belong to; other selected primitives are added as whole
+template<typename FaceFunctor, typename InstanceFunctor>
+void Selection_forEachFocusable( FaceFunctor faceFunctor, InstanceFunctor instanceFunctor ){
+	const bool faces = !g_SelectedFaceInstances.empty();
+	if ( faces ) {
+		g_SelectedFaceInstances.foreach( [&]( FaceInstance& faceInstance ){
+			if ( faceInstance.getFace().contributes() )
+				faceFunctor( faceInstance );
+		} );
+	}
+	class Visitor : public SelectionSystem::Visitor
+	{
+		const bool m_faces;
+		InstanceFunctor& m_functor;
+	public:
+		Visitor( bool faces, InstanceFunctor& functor ) : m_faces( faces ), m_functor( functor ){
+		}
+		void visit( scene::Instance& instance ) const override {
+			if ( m_faces && Instance_getBrush( instance ) != nullptr )
+				return;
+			m_functor( instance );
+		}
+	};
+	GlobalSelectionSystem().foreachSelected( Visitor( faces, instanceFunctor ) );
+}
+
+std::vector<FocusTarget> FocusTargets_collect(){
+	std::vector<FocusTarget> targets;
+	Selection_forEachFocusable(
+		[&targets]( FaceInstance& faceInstance ){
+			const Face& face = faceInstance.getFace();
+			targets.push_back( { &faceInstance, Face_getBounds( face ), Vector3( face.plane3().normal() ), true } );
+		},
+		[&targets]( scene::Instance& instance ){
+			const AABB& bounds = instance.worldAABB();
+			if ( aabb_valid( bounds ) )
+				targets.push_back( { &instance, bounds, g_vector3_identity, false } );
+		} );
+	return targets;
+}
+
+std::vector<const void*> g_focusCycleKeys;
+std::size_t g_focusCycleIndex = 0;
+
+const float c_focusCycleDistance = 256;
+
+void FocusTarget_focus( const FocusTarget& target ){
+	CamWnd& camwnd = *g_pParentWnd->GetCamWnd();
+	const Vector3 center = target.bounds.origin;
+	// keep the standard distance, but back off enough to stay outside big items
+	const float distance = std::max( c_focusCycleDistance, float( vector3_length( target.bounds.extents ) ) + 32.f );
+
+	if ( target.hasNormal ) {
+		// look at the face head on, from its front side
+		const Vector3 dir = -target.normal;
+		Vector3 angles( Camera_getAngles( camwnd ) );
+		angles[CAMERA_YAW] = radians_to_degrees( atan2( dir[1], dir[0] ) );
+		angles[CAMERA_PITCH] = radians_to_degrees( asin( std::clamp( dir[2], -1.f, 1.f ) ) );
+		angles[CAMERA_ROLL] = 0;
+		Camera_setAngles( camwnd, angles );
+		Camera_setOrigin( camwnd, center + target.normal * distance );
+	}
+	else{
+		// keep current view direction; vpn points backwards from the view
+		Camera_setOrigin( camwnd, center + Camera_getViewVector( camwnd ) * distance );
+	}
+
+	g_pParentWnd->forEachXYWnd( [&center]( XYWnd* xywnd ){
+		xywnd->SetOrigin( center );
+	} );
+}
+
+bool Entity_isModelEntity( const Entity& entity ){
+	const char* classname = entity.getClassName();
+	return string_equal_nocase( classname, "misc_model" )
+	    || string_equal_nocase( classname, "misc_gamemodel" );
+}
+
+/// with a single misc_model / misc_gamemodel selected: select and focus the next/previous one using the same "model"
+bool Selection_FocusCycleModels( bool forward ){
+	if ( !g_SelectedFaceInstances.empty() || GlobalSelectionSystem().countSelected() != 1 )
+		return false;
+	scene::Instance& selected = GlobalSelectionSystem().ultimateSelected();
+	const Entity* entity = Node_getEntity( selected.path().top() );
+	if ( entity == nullptr || !Entity_isModelEntity( *entity ) || string_empty( entity->getKeyValue( "model" ) ) )
+		return false;
+	const CopiedString model( entity->getKeyValue( "model" ) );
+
+	class ModelWalker : public scene::Graph::Walker
+	{
+		const char* m_model;
+	public:
+		mutable std::vector<scene::Instance*> m_instances;
+		ModelWalker( const char* model ) : m_model( model ){
+		}
+		bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+			if ( !path.top().get().visible() )
+				return false;
+			const Entity* entity = Node_getEntity( path.top() );
+			if ( entity == nullptr )
+				return true;
+			if ( Entity_isModelEntity( *entity ) && string_equal_nocase( entity->getKeyValue( "model" ), m_model ) )
+				m_instances.push_back( &instance );
+			return false;
+		}
+	} walker( model.c_str() );
+	GlobalSceneGraph().traverse( walker );
+	const std::vector<scene::Instance*>& instances = walker.m_instances;
+	if ( instances.empty() ) // selected one is hidden?
+		return false;
+
+	const auto found = std::ranges::find( instances, &selected );
+	const std::size_t count = instances.size();
+	const std::size_t index = found == instances.cend()
+	                          ? 0
+	                          : ( std::distance( instances.cbegin(), found ) + ( forward ? 1 : count - 1 ) ) % count;
+
+	scene::Instance& next = *instances[index];
+	GlobalSelectionSystem().setSelectedAll( false );
+	Instance_setSelected( next, true );
+	FocusTarget_focus( { &next, next.worldAABB(), g_vector3_identity, false } );
+	globalOutputStream() << "Focus model " << ( index + 1 ) << " / " << count << ": " << model.c_str() << '\n';
+	return true;
+}
+
+void Selection_FocusCycle( bool forward ){
+	if ( Selection_FocusCycleModels( forward ) )
+		return;
+
+	const std::vector<FocusTarget> targets = FocusTargets_collect();
+	if ( targets.empty() ) {
+		globalErrorStream() << "Focus cycle: nothing selected\n";
+		return;
+	}
+
+	std::vector<const void*> keys;
+	keys.reserve( targets.size() );
+	for ( const FocusTarget& target : targets )
+		keys.push_back( target.key );
+
+	if ( keys != g_focusCycleKeys ) { // selection changed: restart
+		g_focusCycleKeys = std::move( keys );
+		g_focusCycleIndex = forward ? 0 : targets.size() - 1;
+	}
+	else{
+		g_focusCycleIndex = ( g_focusCycleIndex + ( forward ? 1 : targets.size() - 1 ) ) % targets.size();
+	}
+
+	FocusTarget_focus( targets[g_focusCycleIndex] );
+	globalOutputStream() << "Focus " << ( g_focusCycleIndex + 1 ) << " / " << targets.size() << '\n';
+}
+
+void Selection_FocusNext(){
+	Selection_FocusCycle( true );
+}
+void Selection_FocusPrev(){
+	Selection_FocusCycle( false );
+}
+
+
+/*
+   Select light entities within a distance of the selected primitives (or selected faces).
+   Distance is measured to the actual brush/face geometry, other primitives use their bounds.
+ */
+double distance_point_aabb( const DoubleVector3& point, const AABB& aabb ){
+	double sq = 0;
+	for ( int i = 0; i < 3; ++i ){
+		const double d = std::max( 0.0, std::fabs( point[i] - aabb.origin[i] ) - aabb.extents[i] );
+		sq += d * d;
+	}
+	return std::sqrt( sq );
+}
+
+double distance_point_segment( const DoubleVector3& point, const DoubleVector3& a, const DoubleVector3& b ){
+	const DoubleVector3 ab = b - a;
+	const double len2 = vector3_length_squared( ab );
+	const double t = len2 > 0? std::clamp( vector3_dot( point - a, ab ) / len2, 0.0, 1.0 ) : 0.0;
+	return vector3_length( point - ( a + ab * t ) );
+}
+
+double distance_point_face( const DoubleVector3& point, const Face& face ){
+	const Winding& winding = face.getWinding();
+	const DoubleVector3 normal( face.plane3().normal() );
+	const double planeDist = vector3_dot( point - winding[0].vertex, normal );
+	const DoubleVector3 projected = point - normal * planeDist;
+
+	bool positive = false, negative = false;
+	double edgeDist = std::numeric_limits<double>::max();
+	for ( std::size_t i = 0; i < winding.numpoints; ++i ){
+		const DoubleVector3& a = winding[i].vertex;
+		const DoubleVector3& b = winding[( i + 1 ) % winding.numpoints].vertex;
+		const double side = vector3_dot( vector3_cross( b - a, projected - a ), normal );
+		if ( side > 1e-6 )
+			positive = true;
+		else if ( side < -1e-6 )
+			negative = true;
+		edgeDist = std::min( edgeDist, distance_point_segment( point, a, b ) );
+	}
+	return ( positive && negative )? edgeDist : std::fabs( planeDist );
+}
+
+double distance_point_brush( const DoubleVector3& point, const Brush& brush ){
+	bool inside = true;
+	double dist = std::numeric_limits<double>::max();
+	Brush_forEachFace( brush, [&]( const Face& face ){
+		if ( !face.contributes() )
+			return;
+		if ( plane3_distance_to_point( face.plane3(), point ) > 0 ) { // closest point lies on a face the point is in front of
+			inside = false;
+			dist = std::min( dist, distance_point_face( point, face ) );
+		}
+	} );
+	return inside? 0 : dist;
+}
+
+struct NearbySource
+{
+	AABB bounds;
+	const Face* face;
+	const Brush* brush;
+};
+
+double NearbySource_distance( const NearbySource& source, const DoubleVector3& point ){
+	if ( source.face != nullptr )
+		return distance_point_face( point, *source.face );
+	if ( source.brush != nullptr )
+		return distance_point_brush( point, *source.brush );
+	return distance_point_aabb( point, source.bounds );
+}
+
+int g_selectNearbyLightsDistance = 256;
+
+void Select_NearbyLights( double maxDistance ){
+	std::vector<NearbySource> sources;
+	Selection_forEachFocusable(
+		[&sources]( FaceInstance& faceInstance ){
+			const Face& face = faceInstance.getFace();
+			sources.push_back( { Face_getBounds( face ), &face, nullptr } );
+		},
+		[&sources]( scene::Instance& instance ){
+			if ( Instance_isLightEntity( instance ) || !aabb_valid( instance.worldAABB() ) )
+				return;
+			const BrushInstance* brush = Instance_getBrush( instance );
+			sources.push_back( { instance.worldAABB(), nullptr, brush != nullptr? &brush->getBrush() : nullptr } );
+		} );
+
+	if ( sources.empty() ) {
+		globalErrorStream() << "SelectNearbyLights: no brushes, patches or faces selected\n";
+		return;
+	}
+
+	class LightWalker : public scene::Graph::Walker
+	{
+		const std::vector<NearbySource>& m_sources;
+		const double m_maxDistance;
+	public:
+		mutable std::vector<scene::Instance*> m_lights;
+		LightWalker( const std::vector<NearbySource>& sources, double maxDistance ) : m_sources( sources ), m_maxDistance( maxDistance ){
+		}
+		bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+			if ( !path.top().get().visible() )
+				return false;
+			const Entity* entity = Node_getEntity( path.top() );
+			if ( entity == nullptr )
+				return true;
+			if ( string_equal_prefix_nocase( entity->getClassName(), "light" ) ) {
+				DoubleVector3 origin;
+				if ( !string_parse_vector3( entity->getKeyValue( "origin" ), origin ) )
+					origin = instance.worldAABB().origin;
+				for ( const NearbySource& source : m_sources ){
+					if ( distance_point_aabb( origin, source.bounds ) <= m_maxDistance
+					  && NearbySource_distance( source, origin ) <= m_maxDistance ) {
+						m_lights.push_back( &instance );
+						break;
+					}
+				}
+			}
+			return false; // entities don't contain lights
+		}
+	} walker( sources, maxDistance );
+	GlobalSceneGraph().traverse( walker );
+	const std::vector<scene::Instance*>& lights = walker.m_lights;
+
+	if ( GlobalSelectionSystem().Mode() == SelectionSystem::eComponent ) {
+		GlobalSelectionSystem().setSelectedAllComponents( false );
+		SelectionSystem_DefaultMode();
+	}
+	GlobalSelectionSystem().setSelectedAllComponents( false ); // primitive mode face selection
+	GlobalSelectionSystem().setSelectedAll( false );
+	for ( scene::Instance* instance : lights )
+		Instance_setSelected( *instance, true );
+
+	globalOutputStream() << "SelectNearbyLights: " << lights.size() << " lights within " << maxDistance << " units of " << sources.size() << " selected items\n";
+}
+
+void Select_NearbyLights_dialog(){
+	bool ok = false;
+	const int distance = QInputDialog::getInt( MainFrame_getWindow(), "Select Nearby Lights",
+	                                           "Select lights within this distance of the selected brushes / faces:",
+	                                           g_selectNearbyLightsDistance, 0, 65536, 16, &ok );
+	if ( ok ) {
+		g_selectNearbyLightsDistance = distance;
+		Select_NearbyLights( distance );
+	}
+}
+} // namespace
+
+
 
 void Select_registerCommands(){
 	GlobalCommands_insert( "ShowHidden", makeCallbackF( Select_ShowAllHidden ), QKeySequence( "Shift+H" ) );
@@ -1879,6 +2219,9 @@ void Select_registerCommands(){
 	GlobalCommands_insert( "ExpandSelectionToPrimitives", makeCallbackF( Scene_ExpandSelectionToPrimitives ), QKeySequence( "Ctrl+E" ) );
 	GlobalCommands_insert( "ExpandSelectionToEntities", makeCallbackF( Scene_ExpandSelectionToEntities ), QKeySequence( "Shift+E" ) );
 	GlobalCommands_insert( "SelectConnectedEntities", makeCallbackF( SelectConnectedEntities ), QKeySequence( "Ctrl+Shift+E" ) );
+	GlobalCommands_insert( "SelectNearbyLights", makeCallbackF( Select_NearbyLights_dialog ) );
+	GlobalCommands_insert( "FocusNextSelected", makeCallbackF( Selection_FocusNext ), QKeySequence( "Ctrl+J" ) );
+	GlobalCommands_insert( "FocusPrevSelected", makeCallbackF( Selection_FocusPrev ), QKeySequence( "Ctrl+Shift+J" ) );
 
 	GlobalCommands_insert( "ArbitraryRotation", makeCallbackF( DoRotateDlg ), QKeySequence( "Shift+R" ) );
 	GlobalCommands_insert( "ArbitraryScale", makeCallbackF( DoScaleDlg ), QKeySequence( "Ctrl+Shift+S" ) );
@@ -1923,6 +2266,7 @@ void Nudge_constructPreferences( PreferencesPage& page ){
 
 void Selection_construct(){
 	GlobalPreferenceSystem().registerPreference( "NudgeAfterClone", BoolImportStringCaller( g_bNudgeAfterClone ), BoolExportStringCaller( g_bNudgeAfterClone ) );
+	GlobalPreferenceSystem().registerPreference( "SelectNearbyLightsDistance", IntImportStringCaller( g_selectNearbyLightsDistance ), IntExportStringCaller( g_selectNearbyLightsDistance ) );
 
 	PreferencesDialog_addSettingsPreferences( makeCallbackF( Nudge_constructPreferences ) );
 

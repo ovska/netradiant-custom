@@ -36,12 +36,14 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -246,6 +248,10 @@ int WINS_OpenReliableSocket( int port ){
 	}
 
 #ifndef WIN32
+	// don't leak the socket into processes started by the editor (the compiler): a child holding
+	// the build monitoring listen socket keeps the port busy, so the next build step can't listen on it
+	fcntl( newsocket, F_SETFD, FD_CLOEXEC );
+
 	// set SO_REUSEADDR to prevent "Address already in use"
 	if ( setsockopt( newsocket, SOL_SOCKET, SO_REUSEADDR, (void *)&_true, sizeof( int ) ) == -1 ) {
 		WinPrint( "WINS_OpenReliableSocket: %s\n", WINS_ErrorMessage( WSAGetLastError() ) );
@@ -305,6 +311,9 @@ int WINS_Accept( int socket, struct sockaddr_s *addr ){
 		return -1;
 	}
 
+#ifndef WIN32
+	fcntl( newsocket, F_SETFD, FD_CLOEXEC );
+#endif
 	if ( setsockopt( newsocket, IPPROTO_TCP, TCP_NODELAY, (void *)&_true, sizeof( int ) ) == SOCKET_ERROR ) {
 		WinPrint( "WINS_Accept: %s\n", WINS_ErrorMessage( WSAGetLastError() ) );
 		WinPrint( "setsockopt error\n" );
@@ -358,14 +367,11 @@ int WINS_Read( int socket, byte *buf, int len, struct sockaddr_s *addr ){
 	}
 	else {
 		ret = recv( socket, buf, len, 0 );
-#ifndef WIN32
-		// if there's no data on the socket ret == -1 and errno == EAGAIN
-		// MSDN states that if ret == 0 the socket has been closed
-		// man recv doesn't say anything
-		if ( ret == 0 ) {
+		// if there's no data on the socket ret == -1 and errno == EAGAIN / WSAEWOULDBLOCK
+		// ret == 0 means the peer has closed the connection (both POSIX and Winsock)
+		if ( ret == 0 && len > 0 ) {
 			return -1;
 		}
-#endif
 	}
 
 	// handle socket read error
@@ -398,29 +404,32 @@ bool WINS_Write( int socket, byte *buf, int len, struct sockaddr_s *addr ){
 			ret = sendto( socket, &buf[written], len - written, 0, (struct sockaddr *)addr, sizeof( struct sockaddr_s ) );
 		}
 		else{
-			ret = send( socket, buf, len, 0 );
+			ret = send( socket, &buf[written], len - written, 0 );
 		}
 
 		if ( ret == SOCKET_ERROR ) {
 #ifdef WIN32
-			if ( WSAGetLastError() != WSAEWOULDBLOCK ) {
-				return false;
-			}
-			Sleep( 1000 );
+			const bool wouldblock = WSAGetLastError() == WSAEWOULDBLOCK;
 #else
-			if ( WSAGetLastError() != EAGAIN ) {
+			const bool wouldblock = WSAGetLastError() == EAGAIN || WSAGetLastError() == EWOULDBLOCK || WSAGetLastError() == EINTR;
+#endif
+			if ( !wouldblock ) {
+				WinPrint( "WINS_Write: %s\n", WINS_ErrorMessage( WSAGetLastError() ) );
 				return false;
 			}
-#endif
+			// the send buffer is full (non-blocking socket): sleep until the socket becomes writable again
+			// instead of busy looping (or sleeping for a fixed long time)
+			fd_set writefds;
+			FD_ZERO( &writefds );
+			FD_SET( socket, &writefds );
+			struct timeval tout = { 1, 0 };
+			select( socket + 1, NULL, &writefds, NULL, &tout );
 		}
 		else {
 			written += ret;
 		}
 	}
-	if ( ret == SOCKET_ERROR ) {
-		WinPrint( "WINS_Write: %s\n", WINS_ErrorMessage( WSAGetLastError() ) );
-	}
-	return ( ret == len );
+	return true;
 }
 
 char *WINS_AddrToString( struct sockaddr_s *addr ){

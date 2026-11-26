@@ -241,6 +241,9 @@ bool ApplySurfaceParm( const char *name, int *contentFlags, int *surfaceFlags, i
 		if( compileFlags != nullptr ){
 			*compileFlags &= ~( sp->compileFlagsClear );
 			*compileFlags |= sp->compileFlags;
+			/* -noalphashadow: alphashadow and lightfilter surfaces keep C_TRANSLUCENT but lose texture-dependent light filtering */
+			if( noAlphaShadow )
+				*compileFlags &= ~( C_ALPHASHADOW | C_LIGHTFILTER );
 		}
 		/* return ok */
 		return true;

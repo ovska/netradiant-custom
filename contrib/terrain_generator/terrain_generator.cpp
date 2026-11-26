@@ -197,18 +197,16 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 		shape_combo->addItem( "Hill",             (int)ShapeType::Hill );
 		shape_combo->addItem( "Crater",           (int)ShapeType::Crater );
 		shape_combo->addItem( "Ridge",            (int)ShapeType::Ridge );
-		shape_combo->addItem( "Slope",            (int)ShapeType::Slope );
 		shape_combo->addItem( "Volcano",          (int)ShapeType::Volcano );
 		shape_combo->addItem( "Valley",           (int)ShapeType::Valley );
 		shape_combo->addItem( "Mesa",             (int)ShapeType::Mesa );
 		shape_combo->addItem( "Island",           (int)ShapeType::Island );
 		shape_combo->addItem( "Canyon",           (int)ShapeType::Canyon );
 		shape_combo->addItem( "Tunnel",           (int)ShapeType::Tunnel );
-		shape_combo->addItem( "Slope Tunnel",     (int)ShapeType::SlopeTunnel );
 		shape_combo->setCurrentIndex( s_shape_index );
 		form->addRow( "Base Shape:", shape_combo );
 
-		// Direction for Slope/Ridge/Valley and tunnels; ignored by radially
+		// Direction for Ridge/Valley/Canyon and tunnels; ignored by radially
 		// symmetric shapes.
 		static int s_axis_index = (int)Axis::X;
 		auto *axis_combo = new ComboBox;
@@ -217,17 +215,30 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 		axis_combo->setCurrentIndex( s_axis_index );
 		form->addRow( "Axis:", axis_combo );
 
-		// Shape height (relabeled per shape below). Auto-derived from the
-		// selection for Slope/Slope Tunnel in Use Selection mode (see
-		// slope_derived below) — the remembered value only shows otherwise.
+		// Shape height (relabeled per shape below).
 		static double s_shape_height = 256.0;
 		auto *shape_height_spin = new DoubleSpinBox( 0, 4096, s_shape_height, 2, 8 );
 		form->addRow( "Peak Height:", shape_height_spin );
 
-		// Tunnel height — only visible for Slope Tunnel
-		static double s_tunnel_height = 256.0;
-		auto *tunnel_height_spin = new DoubleSpinBox( 0, 4096, s_tunnel_height, 2, 8 );
-		form->addRow( "Tunnel Height:", tunnel_height_spin );
+		// Optional slope, tilting any shape. Steepness is the total rise across the
+		// footprint along the angle (0 = +X, 90 = +Y). In Use Selection mode the
+		// steepness is derived from the selection's height (see slope_derived below)
+		// — the remembered value only shows otherwise.
+		static bool   s_slope       = false;
+		static double s_slope_steep = 256.0;
+		static double s_slope_angle = 0.0;
+		auto *slope_check = new QCheckBox( "Slope" );
+		slope_check->setChecked( s_slope );
+		slope_check->setToolTip( "Tilts the whole shape. Works with any base shape." );
+		form->addRow( "", slope_check );
+		auto *slope_steep_spin = new DoubleSpinBox( 0, 4096, s_slope_steep, 2, 8 );
+		slope_steep_spin->setToolTip( "Total rise across the footprint, in the direction of the angle." );
+		form->addRow( "Steepness:", slope_steep_spin );
+		auto *slope_angle_spin = new DoubleSpinBox( 0, 360, s_slope_angle, 1, 15 );
+		slope_angle_spin->setToolTip( "Direction the terrain rises towards, in degrees:\n"
+		                              "0 = +X, 90 = +Y, 180 = -X, 270 = -Y.\n"
+		                              "Tunnels slope along their Axis instead." );
+		form->addRow( "Angle:", slope_angle_spin );
 
 		// Terrace step — hidden for Flat
 		static double s_terrace = 0.0;
@@ -326,7 +337,9 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 			shape_combo->setCurrentIndex( 0 ); // Flat
 			axis_combo->setCurrentIndex( (int)Axis::X );
 			shape_height_spin->setValue( 256.0 );
-			tunnel_height_spin->setValue( 256.0 );
+			slope_check->setChecked( false );
+			slope_steep_spin->setValue( 256.0 );
+			slope_angle_spin->setValue( 0.0 );
 			terrace_spin->setValue( 0.0 );
 			grid_step_combo->setCurrentIndex( 0 ); // 1
 			noise_combo->setCurrentIndex( 0 ); // Perlin
@@ -448,7 +461,8 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 			const Axis      axis   = (Axis)axis_combo->currentData().toInt();
 			const NoiseType noise  = (NoiseType)noise_combo->currentData().toInt();
 			const bool jitter_grid = jitter_check->isChecked();
-			const double tun_height = tunnel_height_spin->value();
+			const bool   slope_on     = slope_check->isChecked();
+			const double slope_angle  = slope_angle_spin->value();
 			const double variance     = variance_spin->value();
 			const double frequency    = frequency_spin->value();
 			const double terrace      = terrace_spin->value();
@@ -493,12 +507,10 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 					target.min_y = s.y0;
 					target.max_y = s.y1;
 					target.min_z = s.z0;
-					// Slopes use the slope height (so the low edge stays at z0+64
-					// instead of sinking below the floor on a steep drop); other
-					// shapes use the selection height.
-					const bool is_slope = ( shape == ShapeType::Slope || shape == ShapeType::SlopeTunnel );
-					const double top_h  = is_slope ? std::max( shape_height_spin->value(), 64.0 )
-					                               : std::max( s.z1 - s.z0, 64.0 );
+					// A slope starts at the minimum thickness and rises from
+					// there by its steepness (so the low edge never sinks below
+					// the floor); other shapes sit at the selection height.
+					const double top_h  = slope_on ? 64.0 : std::max( s.z1 - s.z0, 64.0 );
 					target.max_z    = s.z0 + top_h;
 					target.width_x  = target.max_x - target.min_x;
 					target.length_y = target.max_y - target.min_y;
@@ -514,15 +526,8 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 				}
 			}
 
-			// For Slope/SlopeTunnel in Use Selection mode, the spinbox holds the
-			// full brush Z height; negate the drop amount (Z − 64) so the engine
-			// formula (base_z = shape_height * nx) descends to min_z + 64 instead
-			// of ascending.
-			const bool   slope_from_sel = !use_manual
-			                           && ( shape == ShapeType::Slope || shape == ShapeType::SlopeTunnel );
-			const double shape_height   = slope_from_sel
-			                           ? -( shape_height_spin->value() - 64.0 )
-			                           : shape_height_spin->value();
+			const double shape_height = shape_height_spin->value();
+			const double slope_height = slope_on ? slope_steep_spin->value() : 0.0;
 
 			// One undo step covering both removing the source brush and creating
 			// the generated geometry, so a single Undo restores the original
@@ -560,7 +565,7 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 			GlobalSelectionSystem().setSelectedAll( false );
 
 			// --- Generate ---
-			const bool is_tunnel = ( shape == ShapeType::Tunnel || shape == ShapeType::SlopeTunnel );
+			const bool is_tunnel = ( shape == ShapeType::Tunnel );
 
 			globalOutputStream() << "TerrainGenerator: generating "
 			                     << ( is_tunnel ? "tunnel" : "terrain" )
@@ -570,15 +575,14 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 			                     << ", texture: " << texture << "\n";
 
 			if ( is_tunnel ) {
-				const double cave_height    = ( shape == ShapeType::SlopeTunnel ) ? tun_height   : shape_height;
-				const double slope_height   = ( shape == ShapeType::SlopeTunnel ) ? shape_height : 0;
-				const double tunnel_terrace = ( shape == ShapeType::SlopeTunnel ) ? terrace      : 0.0;
-				auto maps = generate_tunnel_height_maps( target, step_x, step_y, cave_height, slope_height, variance, frequency, noise, tunnel_terrace, axis, grid_step );
-				build_tunnel_brushes( target, step_x, step_y, maps, texture, cave_height, slope_height, axis );
+				// A tunnel slopes along its own axis; terrace only matters when it slopes.
+				const double tunnel_terrace = slope_on ? terrace : 0.0;
+				auto maps = generate_tunnel_height_maps( target, step_x, step_y, shape_height, slope_height, variance, frequency, noise, tunnel_terrace, axis, grid_step );
+				build_tunnel_brushes( target, step_x, step_y, maps, texture, shape_height, slope_height, axis );
 			}
 			else {
-				bool split_diagonally = ( variance > 0 || shape != ShapeType::Flat || jitter_grid );
-				auto height_map = generate_height_map( target, step_x, step_y, shape, shape_height, variance, frequency, noise, terrace, axis, jitter_grid, grid_step );
+				bool split_diagonally = ( variance > 0 || shape != ShapeType::Flat || jitter_grid || slope_on );
+				auto height_map = generate_height_map( target, step_x, step_y, shape, shape_height, variance, frequency, noise, terrace, axis, jitter_grid, grid_step, slope_height, slope_angle );
 				build_terrain_brushes( target, step_x, step_y, height_map, texture, split_diagonally );
 			}
 
@@ -601,22 +605,33 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 			"Peak Height:",    // Hill
 			"Crater Depth:",   // Crater
 			"Ridge Height:",   // Ridge
-			"Slope Height:",   // Slope
 			"Volcano Height:", // Volcano
 			"Valley Depth:",   // Valley
 			"Tunnel Height:",  // Tunnel
-			"Slope Height:",   // SlopeTunnel
 			"Mesa Height:",    // Mesa
 			"Island Height:",  // Island
 			"Canyon Depth:",   // Canyon
 		};
 
-		// Returns true when slope height should be derived from the selection
-		// (Use Selection mode + Slope or Slope Tunnel shape).
+		// Returns true when steepness should be derived from the selection
+		// (Use Selection mode + Slope checked).
 		auto slope_derived = [&]() -> bool {
-			const ShapeType st = (ShapeType)shape_combo->currentData().toInt();
-			return target_combo->currentIndex() == 0
-			    && ( st == ShapeType::Slope || st == ShapeType::SlopeTunnel );
+			return target_combo->currentIndex() == 0 && slope_check->isChecked();
+		};
+
+		// Steepness is the selection's height above the 64 unit minimum thickness
+		// the slope starts from. Prefers the stored footprint height over the live
+		// (grown) selection, which would over-steepen the slope.
+		auto derive_slope_steepness = [&](){
+			double sw, sl, sh;
+			if ( read_stored_size( sw, sl, sh ) ) {
+				slope_steep_spin->setValue( std::max( sh - 64.0, 0.0 ) );
+			}
+			else {
+				const SelBounds s = query_sel();
+				if ( s.valid )
+					slope_steep_spin->setValue( std::max( s.z1 - s.z0 - 64.0, 0.0 ) );
+			}
 		};
 
 		// Suppressed only for the initial post-restore call below, so a
@@ -631,19 +646,8 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 			const bool use_sel = ( idx == 0 );
 			if ( use_sel ) {
 				refresh_sel_labels();
-				if ( slope_derived() && auto_derive_slope_height ) {
-					// Prefer the stored footprint height over the live (grown)
-					// selection, which would over-steepen the slope.
-					double sw, sl, sh;
-					if ( read_stored_size( sw, sl, sh ) ) {
-						shape_height_spin->setValue( sh );
-					}
-					else {
-						const SelBounds s = query_sel();
-						if ( s.valid )
-							shape_height_spin->setValue( s.z1 - s.z0 );
-					}
-				}
+				if ( slope_derived() && auto_derive_slope_height )
+					derive_slope_steepness();
 			}
 			set_row_visible( sel_w_label,   use_sel );
 			set_row_visible( sel_l_label,   use_sel );
@@ -665,9 +669,9 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 		auto update_shape = [&]( int idx ){
 			const ShapeType st         = (ShapeType)shape_combo->itemData( idx ).toInt();
 			const bool is_flat         = ( st == ShapeType::Flat );
-			const bool is_slope_tunnel = ( st == ShapeType::SlopeTunnel );
-			const bool is_tunnel_shape = ( st == ShapeType::Tunnel || st == ShapeType::SlopeTunnel );
-			const bool has_axis        = ( st == ShapeType::Slope || st == ShapeType::Ridge || st == ShapeType::Valley
+			const bool is_tunnel_shape = ( st == ShapeType::Tunnel );
+			const bool slope_on        = slope_check->isChecked();
+			const bool has_axis        = ( st == ShapeType::Ridge || st == ShapeType::Valley
 			                             || st == ShapeType::Canyon || is_tunnel_shape );
 
 			set_row_visible( axis_combo, has_axis );
@@ -676,10 +680,12 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 				if ( auto *lbl = qobject_cast<QLabel*>( form->labelForField( shape_height_spin ) ) )
 					lbl->setText( shape_height_label[(int)st] );
 			}
-			set_row_visible( tunnel_height_spin, is_slope_tunnel );
-			// Terrace not applicable to flat tunnels (no slope to step),
-			// but valid for slope tunnels where the floor descends along Y
-			set_row_visible( terrace_spin, !is_flat && st != ShapeType::Tunnel );
+			set_row_visible( slope_steep_spin, slope_on );
+			// A tunnel slopes along its own axis, so only the other shapes take an angle.
+			set_row_visible( slope_angle_spin, slope_on && !is_tunnel_shape );
+			// Terrace needs something to step: any shape but Flat, or a slope. Flat
+			// tunnels have nothing to step either.
+			set_row_visible( terrace_spin, ( !is_flat || slope_on ) && ( !is_tunnel_shape || slope_on ) );
 			// Irregular grid only applies to standard terrain (generate_height_map),
 			// not tunnels.
 			set_row_visible( jitter_check, !is_tunnel_shape );
@@ -689,6 +695,11 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 		QObject::connect( target_combo, QOverload<int>::of( &QComboBox::currentIndexChanged ), update_target_mode );
 		QObject::connect( sq_advanced,  &QCheckBox::toggled,                                   update_advanced );
 		QObject::connect( shape_combo,  QOverload<int>::of( &QComboBox::currentIndexChanged ), update_shape );
+		QObject::connect( slope_check,  &QCheckBox::toggled, [&]( bool on ){
+			if ( on && slope_derived() )
+				derive_slope_steepness();
+			update_shape( shape_combo->currentIndex() );
+		} );
 
 		// Set initial visibility. Slope-height auto-derive is suppressed across
 		// this call so the just-restored height survives dialog open.
@@ -719,7 +730,9 @@ void dispatch( const char* command, float* vMin, float* vMax, bool bSingleBrush 
 		s_shape_index      = shape_combo->currentIndex();
 		s_axis_index       = axis_combo->currentIndex();
 		s_shape_height     = shape_height_spin->value();
-		s_tunnel_height    = tunnel_height_spin->value();
+		s_slope            = slope_check->isChecked();
+		s_slope_steep      = slope_steep_spin->value();
+		s_slope_angle      = slope_angle_spin->value();
 		s_terrace          = terrace_spin->value();
 		s_grid_step_index  = grid_step_combo->currentIndex();
 		s_noise_index      = noise_combo->currentIndex();

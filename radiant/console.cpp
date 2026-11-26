@@ -36,6 +36,11 @@
 #include <QMenu>
 #include <QApplication>
 #include <QClipboard>
+#include <QThread>
+#include <QTimer>
+
+#include <string>
+#include "timer.h"
 
 #ifndef WIN32
 #include <unistd.h> // write()
@@ -100,6 +105,7 @@ QWidget* Console_constructWindow(){
 	QPlainTextEdit *text = new QPlainTextEdit_console();
 	text->setReadOnly( true );
 	text->setUndoRedoEnabled( false );
+	text->setMaximumBlockCount( 50000 ); // bound memory and layout cost in long sessions; radiant.log keeps everything
 	text->setMinimumHeight( 10 );
 	text->setFocusPolicy( Qt::FocusPolicy::NoFocus );
 
@@ -114,26 +120,91 @@ QWidget* Console_constructWindow(){
 	return text;
 }
 
-//#pragma GCC push_options
-//#pragma GCC optimize ("O0")
-
-class GtkTextBufferOutputStream : public TextOutputStream
+namespace
 {
-	QPlainTextEdit* textBuffer;
-public:
-	GtkTextBufferOutputStream( QPlainTextEdit* textBuffer ) : textBuffer( textBuffer ) {
-	}
-	std::size_t
-#ifdef __GNUC__
-//__attribute__((optimize("O0")))
-#endif
-	write( const char* buffer, std::size_t length ) override {
-		textBuffer->insertPlainText( QString::fromLatin1( buffer, length ) );
-		return length;
-	}
+// console output is coalesced until a newline, so `globalOutputStream() << a << b << '\n'`
+// results in a single terminal write and a single widget insertion instead of one per <<
+struct PendingConsoleText
+{
+	std::string text;
+	int level = SYS_STD;
+	bool flushScheduled = false;
 };
+PendingConsoleText g_pendingConsole;
 
-//#pragma GCC pop_options
+// limits event processing while screen updates are disabled (long operations printing a lot)
+Timer g_consoleProcessTimer;
+
+void Console_setLevelFormat( int level ){
+	QTextCharFormat format = g_console->currentCharFormat();
+	switch ( level )
+	{
+	case SYS_WRN:
+	case SYS_ERR:
+		{
+			const QColor color = level == SYS_WRN? QColor( 255, 127, 0 ) : QColor( 255, 0, 0 );
+			if ( !format.hasProperty( QTextFormat::ForegroundBrush ) || format.foreground().color() != color ) {
+				format.setForeground( color );
+				g_console->setCurrentCharFormat( format );
+			}
+		}
+		break;
+	case SYS_STD:
+	case SYS_VRB:
+	default:
+		if ( format.hasProperty( QTextFormat::ForegroundBrush ) ) {
+			format.clearForeground();
+			g_console->setCurrentCharFormat( format );
+		}
+		break;
+	}
+}
+
+void Console_flushPending(){
+	if ( g_pendingConsole.text.empty() ) {
+		return;
+	}
+	// take the text out first: processing gui events below may print again
+	std::string text;
+	text.swap( g_pendingConsole.text );
+	const int level = g_pendingConsole.level;
+	const bool contains_newline = text.find( '\n' ) != std::string::npos;
+
+#ifndef WIN32
+	{  // on linux/macos log also to terminal
+		switch ( level )
+		{
+		case SYS_WRN:
+		case SYS_ERR:
+			write( 2, text.data(), text.size() );
+			break;
+		case SYS_STD:
+		case SYS_VRB:
+		default:
+			write( 1, text.data(), text.size() );
+			break;
+		}
+	}
+#endif
+
+	if ( g_console != 0 ) {
+		g_console->moveCursor( QTextCursor::End ); // must go before setCurrentCharFormat() & insertPlainText()
+		Console_setLevelFormat( level );
+		g_console->insertPlainText( QString::fromLatin1( text.data(), text.size() ) );
+
+		if ( contains_newline ) {
+			g_console->ensureCursorVisible();
+
+			// update console widget if we're doing something time-consuming
+			// throttled: pumping the event loop for every printed line makes chatty operations very slow
+			if ( !ScreenUpdates_Enabled() && g_console->isVisible() && g_consoleProcessTimer.elapsed_msec() >= 50 ) {
+				ScreenUpdates_process();
+				g_consoleProcessTimer.start();
+			}
+		}
+	}
+}
+}
 
 std::size_t Sys_Print( int level, const char* buf, std::size_t length ){
 	const bool contains_newline = std::find( buf, buf + length, '\n' ) != buf + length;
@@ -150,59 +221,28 @@ std::size_t Sys_Print( int level, const char* buf, std::size_t length ){
 	}
 
 	if ( level != SYS_NOCON ) {
-#ifndef WIN32
-		{  // on linux/macos log also to terminal
-			switch ( level )
-			{
-			case SYS_WRN:
-			case SYS_ERR:
-				write( 2, buf, length );
-				break;
-			case SYS_STD:
-			case SYS_VRB:
-			default:
-				write( 1, buf, length );
-				break;
+		if ( g_pendingConsole.level != level ) {
+			Console_flushPending();
+			g_pendingConsole.level = level;
+		}
+		g_pendingConsole.text.append( buf, length );
+
+		if ( contains_newline ) {
+			Console_flushPending();
+		}
+		else if ( !g_pendingConsole.flushScheduled ) {
+			// incomplete line: show it once control returns to the event loop, unless completed sooner
+			if ( QCoreApplication::instance() != nullptr && QThread::currentThread() == QCoreApplication::instance()->thread() ) {
+				g_pendingConsole.flushScheduled = true;
+				QTimer::singleShot( 0, [](){
+					g_pendingConsole.flushScheduled = false;
+					Console_flushPending();
+				} );
+			}
+			else{
+				Console_flushPending();
 			}
 		}
-#endif
-
-		if ( g_console != 0 ) {
-			g_console->moveCursor( QTextCursor::End ); // must go before setCurrentCharFormat() & insertPlainText()
-
-			{
-				QTextCharFormat format = g_console->currentCharFormat();
-				switch ( level )
-				{
-				case SYS_WRN:
-					format.setForeground( QColor( 255, 127, 0 ) );
-					break;
-				case SYS_ERR:
-					format.setForeground( QColor( 255, 0, 0 ) );
-					break;
-				case SYS_STD:
-				case SYS_VRB:
-				default:
-					format.clearForeground();
-					break;
-				}
-				g_console->setCurrentCharFormat( format );
-			}
-
-			{
-				GtkTextBufferOutputStream textBuffer( g_console );
-				textBuffer << StringRange( buf, length );
-			}
-
- 			if ( contains_newline ) {
-				g_console->ensureCursorVisible();
-
-				// update console widget immediately if we're doing something time-consuming
-				if ( !ScreenUpdates_Enabled() && g_console->isVisible() ) {
-					ScreenUpdates_process();
-				}
-			}
- 		}
 	}
 	return length;
 }

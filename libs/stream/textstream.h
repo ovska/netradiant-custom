@@ -262,6 +262,19 @@ public:
 /// \brief Writes a floating point value to \p ostream in decimal form with trailing zeros removed.
 template<typename TextOutputStreamType>
 inline TextOutputStreamType& ostream_write( TextOutputStreamType& ostream, const Decimal& decimal ){
+	// fast path for whole numbers, which are most values in grid-snapped maps
+	// produces exactly what the snprintf path below does; -0 and NaN take the snprintf path
+	if ( std::fabs( decimal.m_f ) < 1e9 ) {
+		const int i = static_cast<int>( decimal.m_f );
+		if ( i == decimal.m_f && !( i == 0 && std::signbit( decimal.m_f ) ) ) {
+			const std::size_t bufferSize = 16;
+			char buf[bufferSize];
+			const char* begin = TextOutputDetail::write_signed_decimal_backward( buf + bufferSize, i, false );
+			ostream.write( begin, ( buf + bufferSize ) - begin );
+			return ostream;
+		}
+	}
+
 	const std::size_t bufferSize = 22;
 	char buf[bufferSize];
 	const std::size_t length = std::snprintf( buf, bufferSize, "%10.10lf", decimal.m_f );

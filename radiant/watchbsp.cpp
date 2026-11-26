@@ -208,7 +208,7 @@ constexpr const char* MP_ENGINE_ATTRIBUTE = "mp_engine_macos";
 #error "unsupported platform"
 #endif
 
-static DefaultableString g_engineExecutable( []()->CopiedString{ return g_pGameDescription->getRequiredKeyValue( ENGINE_ATTRIBUTE ); } );
+static DefaultableString g_engineExecutable( []()->CopiedString{ return g_pGameDescription->getKeyValue( ENGINE_ATTRIBUTE ); } );
 static DefaultableString g_engineExecutableMP( []()->CopiedString{ return g_pGameDescription->getKeyValue( MP_ENGINE_ATTRIBUTE ); } );
 
 static DefaultableString g_engineArgs( constructEngineArgs<false> );
@@ -681,15 +681,23 @@ void CWatchBSP::RoutineProcessing(){
 			}
 #endif
 
-			int ret = Net_Wait( m_pInSocket, 0, 0 );
-			if ( ret == -1 ) {
-				globalErrorStream() << "SOCKET_ERROR in CWatchBSP::RoutineProcessing\n";
-				globalErrorStream() << "Terminating the connection.\n";
-				EndMonitoringLoop();
-				return;
-			}
+			// drain everything that is available, not just one message per timer tick:
+			// the compiler blocks when its socket send buffer is full, so reading slowly here slows the compile down
+			// the time budget keeps the GUI responsive when the compiler is very chatty
+			const Timer budget;
+			while ( budget.elapsed_msec() < 15 )
+			{
+				int ret = Net_Wait( m_pInSocket, 0, 0 );
+				if ( ret == -1 ) {
+					globalErrorStream() << "SOCKET_ERROR in CWatchBSP::RoutineProcessing\n";
+					globalErrorStream() << "Terminating the connection.\n";
+					EndMonitoringLoop();
+					return;
+				}
+				if ( ret == 0 ) {
+					break; // nothing more to read for now
+				}
 
-			if ( ret == 1 ) {
 				// the socket has been identified, there's something (message or disconnection)
 				// see if there's anything in input
 				ret = Net_Receive( m_pInSocket, &msg );
@@ -710,6 +718,13 @@ void CWatchBSP::RoutineProcessing(){
 					{
 						xmlParseChunk( m_xmlParserCtxt, m_xmlBuf, static_cast<int>( strlen( m_xmlBuf ) ), 0 );
 					}
+					// parsing may have stopped monitoring (error message, stop on leak)
+					if ( m_eState != EWatching || m_pInSocket == nullptr ) {
+						return;
+					}
+				}
+				else if ( ret == 0 ) {
+					// partial message, the rest of it will arrive later
 				}
 				else
 				{
@@ -729,6 +744,7 @@ void CWatchBSP::RoutineProcessing(){
 					// move to next step or finish
 					m_iCurrentStep++;
 					DoEBeginStep();
+					return;
 				}
 			}
 		}

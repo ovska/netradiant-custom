@@ -59,51 +59,42 @@ int Net_Send( socket_t *sock, netmessage_t *msg ){
 	return WINS_Write( sock->socket, msg->data, msg->size, NULL );
 } //end of the function Net_SendSocketReliable
 //===========================================================================
-// returns the number of bytes received
-// -1 on error
+// reads from a non-blocking socket; partial reads of both the size header
+// and the message body are kept in sock->msg and resumed on the next call
 //
-// Parameter:				-
-// Returns:					-
-// Changes Globals:		-
+// returns the size of a completely received message (> 0)
+// 0 when no complete message is available yet
+// -1 on error or when the connection was closed
 //===========================================================================
 int Net_Receive( socket_t *sock, netmessage_t *msg ){
 	int curread;
 
-	if ( sock->remaining > 0 ) {
-		curread = WINS_Read( sock->socket, &sock->msg.data[sock->msg.size], sock->remaining, NULL );
+	if ( sock->remaining <= 0 ) {
+		// read the 4 byte size header, sock->msg.size bytes of it are already in
+		curread = WINS_Read( sock->socket, &sock->msg.data[sock->msg.size], 4 - sock->msg.size, NULL );
 		if ( curread == -1 ) {
-			WinPrint( "Net_Receive: read error\n" );
+			WinPrint( "Net_Receive: size header read error\n" );
 			return -1;
 		} //end if
-		sock->remaining -= curread;
 		sock->msg.size += curread;
-		if ( sock->remaining <= 0 ) {
-			sock->remaining = 0;
-			memcpy( msg, &sock->msg, sizeof( netmessage_t ) );
+		if ( sock->msg.size < 4 ) {
+			return 0;
+		}
+		sock->msg.read = 0;
+		sock->remaining = NMSG_ReadLong( &sock->msg );
+		if ( sock->remaining == 0 ) {
+			// empty message
 			sock->msg.size = 0;
-			return msg->size - 4;
+			return 0;
+		}
+		if ( sock->remaining < 0 || sock->remaining > MAX_NETMESSAGE - 4 ) {
+			WinPrint( "Net_Receive: invalid message size %d\n", sock->remaining );
+			sock->remaining = 0;
+			sock->msg.size = 0;
+			return -1;
 		} //end if
-		return 0;
 	} //end if
-	sock->msg.size = WINS_Read( sock->socket, sock->msg.data, 4, NULL );
-	if ( sock->msg.size == 0 ) {
-		return 0;
-	}
-	if ( sock->msg.size == -1 ) {
-		WinPrint( "Net_Receive: size header read error\n" );
-		return -1;
-	} //end if
-	  //WinPrint( "Net_Receive: message size header %d\n", msg->size );
-	sock->msg.read = 0;
-	sock->remaining = NMSG_ReadLong( &sock->msg );
-	if ( sock->remaining == 0 ) {
-		return 0;
-	}
-	if ( sock->remaining < 0 || sock->remaining > MAX_NETMESSAGE ) {
-		WinPrint( "Net_Receive: invalid message size %d\n", sock->remaining );
-		return -1;
-	} //end if
-	  //try to read the message
+	  //try to read the (rest of the) message
 	curread = WINS_Read( sock->socket, &sock->msg.data[sock->msg.size], sock->remaining, NULL );
 	if ( curread == -1 ) {
 		WinPrint( "Net_Receive: read error\n" );
@@ -118,9 +109,6 @@ int Net_Receive( socket_t *sock, netmessage_t *msg ){
 		return msg->size - 4;
 	} //end if
 	  //the message has not been completely read yet
-#ifdef _DEBUG
-	printf( "++timo TODO: debug the Net_Receive on big size messages\n" );
-#endif
 	return 0;
 } //end of the function Net_Receive
 //===========================================================================

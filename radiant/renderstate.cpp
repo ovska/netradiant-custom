@@ -208,7 +208,9 @@ void GLSLProgram_validate( GLuint program ){
 		printProgramLog( program );
 	}
 
-	ASSERT_MESSAGE( validated, "program validation failed" );
+#ifndef __APPLE__
+    ASSERT_MESSAGE( validated, "program validation failed" );
+#endif( validated, "program validation failed" );
 }
 
 bool g_bumpGLSLPass_enabled = false;

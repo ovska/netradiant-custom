@@ -61,10 +61,11 @@ bool Q_Exec( const char *cmd, char *cmdline, const char *, bool, bool waitfor ){
 		//		 to /dev/null - aka build monitoring - as it's already going to
 		//		 be written to stdout via 'radiant/console.cpp → Sys_print
 		if ( cmdline != nullptr && ( strstr( cmdline, "q3map2" ) != nullptr ) && ( strstr( cmdline, "-connect" ) != nullptr ) ) {
-			int devNullFd = open( "/dev/null", 0 );
+			int devNullFd = open( "/dev/null", O_WRONLY );
 			if ( devNullFd != -1 ) {
 				dup2( devNullFd, 1 );
 				dup2( devNullFd, 2 );
+				close( devNullFd );
 			}
 		}
 
@@ -83,14 +84,13 @@ bool Q_Exec( const char *cmd, char *cmdline, const char *, bool, bool waitfor ){
 		while ( *pCmd == ' ' )
 			pCmd++;
 #ifdef _DEBUG
-		printf( "Running system...\n" );
+		printf( "Running shell...\n" );
 		printf( "Command: %s\n", pCmd );
 #endif
-		system( pCmd );
-#ifdef _DEBUG
-		printf( "system() returned\n" );
-#endif
-		_exit( 0 );
+		// replace this forked copy of the editor with the shell (rather than system(), which keeps it alive until the command ends):
+		// descriptors marked close-on-exec, like the build monitoring listen socket, then don't stay held by the child
+		execl( "/bin/sh", "sh", "-c", pCmd, (char*)nullptr );
+		_exit( 127 ); // exec failed
 		break;
 	}
 	return true;

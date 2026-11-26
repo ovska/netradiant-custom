@@ -81,7 +81,9 @@ void xml_SendNode( xmlNodePtr node ){
 
 	xml_message_flush(); /* flush regular print messages buffer, so that special ones will appear at correct spot */
 
-	xmlAddChild( doc->children, node );
+#ifdef DBG_XML
+	xmlAddChild( doc->children, node ); // keep the whole run in the document for DumpXML()
+#endif
 
 	if ( brdcst_socket ) {
 		xmlBufferPtr xml_buf = xmlBufferCreate();
@@ -105,6 +107,11 @@ void xml_SendNode( xmlNodePtr node ){
 
 		xmlBufferFree( xml_buf );
 	}
+
+#ifndef DBG_XML
+	// nothing reads the document, don't accumulate the whole log in memory
+	xmlFreeNode( node );
+#endif
 }
 
 void xml_Select( const char *msg, int entitynum, int brushnum, bool bError ){
@@ -330,6 +337,12 @@ static void FPrintf( int flag, char *buf ){
 	if ( flag & SYS_NOXMLflag ) {
 		return;
 	}
+#ifndef DBG_XML
+	// not connected to a monitoring editor (no -connect): nobody would ever see the XML
+	if ( brdcst_socket == nullptr ) {
+		return;
+	}
+#endif
 
 	// output an XML file of the run
 	// use the DOM interface to build a tree

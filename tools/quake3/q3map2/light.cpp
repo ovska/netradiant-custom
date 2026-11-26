@@ -316,6 +316,34 @@ static void CreateSkyLights( const skylight_t& skylight, const Vector3& color, f
    creates lights from light entities
  */
 
+/* naive: color of the first sky shader, for lights tagged with _skylight */
+static const Vector3* FindSkyColor( bool sun ){
+	static bool done[ 2 ];
+	static const Vector3 *found[ 2 ];
+	if ( !done[ sun ] ) {
+		done[ sun ] = true;
+		for ( size_t i = 0; i < bspDrawSurfaces.size() && !found[ sun ]; ++i )
+		{
+			const shaderInfo_t& si = *surfaceInfos[ i ].si;
+			if ( !( si.compileFlags & C_SKY ) ) {
+				continue;
+			}
+			if ( sun ) {
+				if ( !si.suns.empty() ) {
+					found[ sun ] = &si.suns[ 0 ].color;
+				}
+			}
+			else if ( !si.skylights.empty() || !si.skyParmsImageBase.empty() ) {
+				found[ sun ] = &si.color;
+			}
+		}
+		if ( !found[ sun ] ) {
+			Sys_FPrintf( SYS_VRB, "_skylight: no sky %s found\n", sun? "sun" : "color" );
+		}
+	}
+	return found[ sun ];
+}
+
 static void CreateEntityLights(){
 	/* go through entity list and find lights */
 	for ( std::size_t i = 0; i < entities.size(); ++i )
@@ -469,6 +497,12 @@ static void CreateEntityLights(){
 			light.color.set( 1 );
 		}
 
+		const char *skyTag;
+		if ( e.read_keyvalue( skyTag, "_skylight" ) && *skyTag ) {
+			if ( const Vector3 *c = FindSkyColor( striEqual( skyTag, "sun" ) ) ) {
+				light.color = *c;
+			}
+		}
 
 		if( !e.read_keyvalue( light.extraDist, "_extradist" ) )
 			light.extraDist = extraDist;
@@ -2727,6 +2761,10 @@ int LightMain( Args& args ){
 		while ( args.takeArg( "-notrace" ) ) {
 			noTrace = true;
 			Sys_Printf( "Shadow occlusion disabled\n" );
+		}
+		while ( args.takeArg( "-noalphashadow" ) ) {
+			noAlphaShadow = true;
+			Sys_Printf( "Alphashadow and lightfilter flags ignored\n" );
 		}
 		while ( args.takeArg( "-patchshadows" ) ) {
 			patchShadows = true;

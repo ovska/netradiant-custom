@@ -816,6 +816,7 @@ void Scene_BrushConstructPrefab( scene::Graph& graph, EBrushPrefab type, std::si
 }
 
 #include "filterbar.h"
+#include "select.h"
 extern bool g_brush_always_caulk;
 
 void Scene_BrushResize_Cuboid( scene::Node*& node, const AABB& bounds ){
@@ -1409,6 +1410,15 @@ void Select_MakeStructural(){
 	Scene_BrushSetDetail_Selected( GlobalSceneGraph(), false );
 }
 
+// selected brushes, patches or (in face mode) selected brush faces
+void Select_Caulk(){
+	Select_SetShader_Undo( GetCaulkShader() );
+}
+
+void Select_Nodraw(){
+	Select_SetShader_Undo( GetCommonShader( "nodraw" ).c_str() );
+}
+
 class BrushMakeSided
 {
 	std::size_t m_count;
@@ -1492,6 +1502,8 @@ void Brush_registerCommands(){
 
 	GlobalCommands_insert( "MakeDetail", makeCallbackF( Select_MakeDetail ), QKeySequence( "Alt+D" ) );
 	GlobalCommands_insert( "MakeStructural", makeCallbackF( Select_MakeStructural ), QKeySequence( "Alt+S" ) );
+	GlobalCommands_insert( "CaulkSelection", makeCallbackF( Select_Caulk ) );
+	GlobalCommands_insert( "NodrawSelection", makeCallbackF( Select_Nodraw ) );
 }
 
 void Brush_constructMenu( QMenu* menu ){
@@ -1532,6 +1544,8 @@ void Brush_constructMenu( QMenu* menu ){
 	create_check_menu_item_with_mnemonic( menu, "Texture Vertex Lock", "TogTexVertexLock" );
 	create_menu_item_with_mnemonic( menu, "Reset Texture", "TextureReset/Cap" );
 	create_menu_item_with_mnemonic( menu, "AutoCaulk Selected", "AutoCaulkSelected" );
+	create_menu_item_with_mnemonic( menu, "Caulk Selection", "CaulkSelection" );
+	create_menu_item_with_mnemonic( menu, "Nodraw Selection", "NodrawSelection" );
 
 	command_connect_accelerator( "Brush3Sided" );
 	command_connect_accelerator( "Brush4Sided" );

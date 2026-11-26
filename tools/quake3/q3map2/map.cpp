@@ -838,6 +838,55 @@ static void FinishBrush( bool noCollapseGroups, entity_t& mapEnt ){
 
 
 /*
+   AddGeneratedBrush()
+   adds a brush made by the compiler (snowfall) to an entity, as if it had been parsed from the map
+ */
+
+void AddGeneratedBrush( entity_t& mapEnt, const std::vector<generatedSide_t>& sides, int brushNum ){
+	buildBrush.sides.clear();
+	buildBrush.detail = false;
+	buildBrush.entityNum = mapEnt.mapEntityNum;
+	buildBrush.brushNum = brushNum;
+
+	for ( const generatedSide_t& gs : sides )
+	{
+		side_t& side = buildBrush.sides.emplace_back();
+		side.plane = gs.plane;
+		side.planenum = FindFloatPlane( Plane3f( gs.plane ) );
+		side.vecs[0] = gs.vecs[0];
+		side.vecs[1] = gs.vecs[1];
+		side.shaderInfo = gs.shaderInfo;
+		side.surfaceFlags = gs.shaderInfo->surfaceFlags;
+		side.contentFlags = gs.shaderInfo->contentFlags;
+		side.compileFlags = gs.shaderInfo->compileFlags;
+		side.value        = gs.shaderInfo->value;
+	}
+
+	SetBrushContents( buildBrush );
+
+	const size_t count = mapEnt.brushes.size();
+	FinishBrush( false, mapEnt );
+	if ( mapEnt.brushes.size() == count ) {
+		return;
+	}
+
+	/* same per-entity settings as the brushes parsed for this entity */
+	const EntityCompileParams params = ParseEntityCompileParams( mapEnt, nullptr, mapEnt.mapEntityNum == 0 );
+	brush_t& b = buildBrush.opaque? mapEnt.brushes.front() : mapEnt.brushes.back();
+	b.entityNum = mapEnt.mapEntityNum;
+	b.castShadows        = params.castShadows;
+	b.recvShadows        = params.recvShadows;
+	b.lightmapSampleSize = params.lightmapSampleSize;
+	b.lightmapScale      = params.lightmapScale;
+	b.celShader          = params.celShader;
+	b.shadeAngleDegrees  = params.shadeAngle;
+	b.ambientColor       = params.ambientColor;
+	b.eMinmax            = b.minmax;
+}
+
+
+
+/*
    TextureAxisFromPlane()
    determines best orthogonal axis to project a texture onto a wall
    (must be identical in radiant!)
@@ -1601,6 +1650,13 @@ static bool ParseMapEntity( bool onlyLights, bool noCollapseGroups, int mapEntit
 		return true;
 	}
 
+	/* snowfall regions are only read by the compiler, the entity itself is dropped */
+	if ( striEqual( "snowfall_region", classname ) ) {
+		SnowfallAddRegion( mapEnt );
+		entities.pop_back();
+		return true;
+	}
+
 	/* ydnar: determine if this is a func_group */
 	const bool funcGroup = striEqual( "func_group", classname );
 
@@ -1705,6 +1761,9 @@ void LoadMapFile( const char *filename, bool onlyLights, bool noCollapseGroups )
 	}
 	else
 	{
+		/* generated snowfall brushes */
+		SnowfallGenerate();
+
 		/* set map bounds */
 		g_mapMinmax.clear();
 		for ( const brush_t& brush : entities[ 0 ].brushes )

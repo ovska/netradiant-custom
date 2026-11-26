@@ -120,8 +120,17 @@ TerrainMap generate_height_map( const BrushData& target, double step_x, double s
                                 ShapeType shape_type, double shape_height,
                                 double variance, double frequency,
                                 NoiseType noise_type, double terrace_step,
-                                Axis axis, bool jitter_grid, double grid_step ){
+                                Axis axis, bool jitter_grid, double grid_step,
+                                double slope_height, double slope_angle ){
 	TerrainMap height_map;
+
+	// Unit vector of the slope direction and the footprint's extent along it, so the tilt
+	// runs from 0 to slope_height exactly between the two extreme corners.
+	const double slope_rad = slope_angle * std::numbers::pi / 180.0;
+	const double slope_cos = std::cos( slope_rad ), slope_sin = std::sin( slope_rad );
+	const double slope_extent = std::abs( target.width_x * slope_cos ) + std::abs( target.length_y * slope_sin );
+	const double centre_x = ( target.min_x + target.max_x ) * 0.5;
+	const double centre_y = ( target.min_y + target.max_y ) * 0.5;
 
 	double seed_x = random_double() * 10000.0;
 	double seed_y = random_double() * 10000.0;
@@ -135,7 +144,7 @@ TerrainMap generate_height_map( const BrushData& target, double step_x, double s
 			double nx = target.width_x  > 0 ? ( x - target.min_x ) / target.width_x  : 0.0;
 			double ny = target.length_y > 0 ? ( y - target.min_y ) / target.length_y : 0.0;
 
-			// Position along the axis Slope / Ridge / Valley run along.
+			// Position along the axis Ridge / Valley / Canyon run along.
 			double na = ( axis == Axis::X ) ? nx : ny;
 
 			double center_dist = std::min( 1.0, std::sqrt(
@@ -154,10 +163,6 @@ TerrainMap generate_height_map( const BrushData& target, double step_x, double s
 			case ShapeType::Ridge: {
 				double dist = std::min( 1.0, std::abs( na - 0.5 ) / 0.5 );
 				base_z = shape_height * 0.5 * ( 1.0 + std::cos( dist * std::numbers::pi ) );
-				break;
-			}
-			case ShapeType::Slope: {
-				base_z = shape_height * na;
 				break;
 			}
 			case ShapeType::Volcano: {
@@ -203,10 +208,16 @@ TerrainMap generate_height_map( const BrushData& target, double step_x, double s
 				break;
 			}
 
+			// Optional tilted plane, added to whatever the shape is.
+			if ( slope_height != 0.0 && slope_extent > 0.0 ) {
+				const double proj = ( x - centre_x ) * slope_cos + ( y - centre_y ) * slope_sin;
+				base_z += slope_height * ( proj / slope_extent + 0.5 );
+			}
+
 			// Terrace before noise is added, so terrace bands stay flat strips
 			// instead of being broken up by per-vertex noise.
 			double shape_z = target.max_z + base_z;
-			if ( shape_type != ShapeType::Flat && terrace_step > 0.0 )
+			if ( ( shape_type != ShapeType::Flat || slope_height != 0.0 ) && terrace_step > 0.0 )
 				shape_z = std::floor( shape_z / terrace_step ) * terrace_step;
 
 			double noise_z = 0.0;

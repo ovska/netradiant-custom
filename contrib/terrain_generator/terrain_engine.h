@@ -27,18 +27,16 @@ struct TunnelMaps
 };
 
 enum class ShapeType {
-	Flat        = 0,
-	Hill        = 1,
-	Crater      = 2,
-	Ridge       = 3,
-	Slope       = 4,
-	Volcano     = 5,
-	Valley      = 6,
-	Tunnel      = 7,
-	SlopeTunnel = 8,
-	Mesa        = 9,
-	Island      = 10,
-	Canyon      = 11
+	Flat    = 0,
+	Hill    = 1,
+	Crater  = 2,
+	Ridge   = 3,
+	Volcano = 4,
+	Valley  = 5,
+	Tunnel  = 6,
+	Mesa    = 7,
+	Island  = 8,
+	Canyon  = 9
 };
 
 enum class NoiseType {
@@ -47,9 +45,10 @@ enum class NoiseType {
 	Random  = 2
 };
 
-// Direction Slope / Ridge / Valley / Tunnel / SlopeTunnel run along. Ignored
-// by radially symmetric shapes (Hill, Crater, Volcano, Mesa, Island). Canyon follows Valley: the axis is the
-// one the cross-section varies along, so the channel itself runs along the other axis.
+// Direction Ridge / Valley / Canyon / Tunnel run along. Ignored by radially symmetric shapes (Hill, Crater,
+// Volcano, Mesa, Island). Canyon follows Valley: the axis is the one the cross-section varies along, so the
+// channel itself runs along the other axis. A slope is independent of the axis: standard terrain takes a free
+// angle, a tunnel slopes along its own axis.
 enum class Axis {
 	X = 0,
 	Y = 1
@@ -63,7 +62,10 @@ TerrainMap generate_height_map( const BrushData& target, double step_x, double s
                                 ShapeType shape_type, double shape_height,
                                 double variance, double frequency,
                                 NoiseType noise_type, double terrace_step,
-                                Axis axis, bool jitter_grid, double grid_step );
+                                Axis axis, bool jitter_grid, double grid_step,
+                                double slope_height = 0.0, double slope_angle = 0.0 );
+// slope_height is the total rise of an optional tilted plane added to any shape, measured across the footprint
+// along slope_angle (degrees, 0 = +X, 90 = +Y); 0 disables it.
 
 TunnelMaps generate_tunnel_height_maps( const BrushData& target, double step_x, double step_y,
                                         double cave_height, double slope_height,
