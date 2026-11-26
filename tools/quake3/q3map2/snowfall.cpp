@@ -31,7 +31,9 @@
      patches     0: ignore patches when tracing                     (1)
      texscale    texture size multiplier: 2 = twice as large, so one repeat covers
                  twice as many units, like the scale fields of the surface inspector  (2)
-     jitter      1: give each curtain a random texture offset, driven by seed         (0)
+                 the texture is anchored to the world: curtains at the same angle and
+                 texscale continue one pattern across brushes and regions
+     jitter      1: give each curtain line a random texture offset, driven by seed    (0)
      seed        changes the random offsets                                           (0)
 
    ------------------------------------------------------------------------------- */
@@ -410,14 +412,12 @@ void MakeCurtains( TraceWorld& world, const SnowRegion& r, shaderInfo_t& snowSha
 				const double half = r.thickness * 0.5;
 				std::vector<generatedSide_t> sides;
 				sides.push_back( MakeSide( nx, ny, 0, c + half, snowShader ) );
-				/* projected straight onto the face: s runs along the curtain from its start edge, t down from its top edge,
-				   both in texels (a vec is texels per unit, so scaling the texture up divides it) */
-				float shiftS = -static_cast<float>( startT ) / r.texScale + jitterS;
-				float shiftT = top / r.texScale + jitterT;
-				shiftS -= std::floor( shiftS / snowShader.shaderWidth ) * snowShader.shaderWidth;
-				shiftT -= std::floor( shiftT / snowShader.shaderHeight ) * snowShader.shaderHeight;
-				sides.back().vecs[0] = Vector4( dx / r.texScale, dy / r.texScale, 0, shiftS );
-				sides.back().vecs[1] = Vector4( 0, 0, -1 / r.texScale, shiftT );
+				/* projected straight onto the face and anchored to the world, not to the brush: s is the distance along
+				   the curtain direction from the world origin, t runs down from z = 0, both in texels (a vec is texels per
+				   unit, so scaling the texture up divides it); every curtain at the same angle and texscale, in any region,
+				   continues the same pattern, so brushes meeting end to end have no seam; jitter offsets whole lines */
+				sides.back().vecs[0] = Vector4( dx / r.texScale, dy / r.texScale, 0, jitterS );
+				sides.back().vecs[1] = Vector4( 0, 0, -1 / r.texScale, jitterT );
 				sides.push_back( MakeSide( -nx, -ny, 0, -( c - half ), nodraw ) );
 				sides.push_back( MakeSide( -dx, -dy, 0, -startT, nodraw ) );
 				sides.push_back( MakeSide( dx, dy, 0, endT, nodraw ) );
