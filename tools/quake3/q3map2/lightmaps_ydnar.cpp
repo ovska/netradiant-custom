@@ -33,6 +33,7 @@
 #include "bspfile_rbsp.h"
 #include "surface_extra.h"
 #include "timer.h"
+#include <bit>
 
 
 
@@ -1691,11 +1692,111 @@ static bool ApproximateLightmap( rawLightmap_t *lm ){
 
 
 /*
+   StampMask
+   the luxels a raw lightmap stamps into an output lightmap, as one bit per luxel in 64 bit words per row,
+   so TestOutLightmapStamp() can test 64 luxels against olm->lightBits at once
+ */
+
+#if defined( __BYTE_ORDER__ ) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define STAMP_MASK_TEST 1
+#else
+#define STAMP_MASK_TEST 0
+#endif
+
+struct StampMask
+{
+	int words = 0;                      /* 64 bit words per row */
+	std::vector<uint64_t> rows;         /* rows[ y * words + x / 64 ] bit x % 64: luxel x, y is used */
+	/* the longest run of used luxels in the first row that has any: runFirst .. runLast in row runRow.
+	   TestOutLightmapStamp() nearly always fails in that row, so it is the one to skip origins by */
+	int runRow = -1, runFirst, runLast;
+
+	void build( const rawLightmap_t *lm, int lightmapNum ){
+		words = ( lm->w + 63 ) / 64;
+		rows.assign( size_t( words ) * lm->h, 0 );
+		for ( int sy = 0; sy < lm->h; ++sy )
+		{
+			int run = 0, longest = 0;
+			for ( int sx = 0; sx < lm->w; ++sx )
+			{
+				if ( lm->getBspLuxel( lightmapNum, sx, sy )[ 0 ] >= 0 ) {
+					rows[ size_t( sy ) * words + sx / 64 ] |= uint64_t( 1 ) << ( sx % 64 );
+					if ( ++run > longest && ( runRow < 0 || runRow == sy ) ) {
+						longest = run;
+						runRow = sy;
+						runFirst = sx - run + 1;
+						runLast = sx;
+					}
+				}
+				else{
+					run = 0;
+				}
+			}
+		}
+	}
+};
+
+/* the 64 bits of a bit_enable() bit array starting at bit index bit; the array needs 8 readable bytes past the last bit */
+static inline uint64_t LoadBits64( const byte *bits, int bit ){
+	const byte *p = bits + ( bit >> 3 );
+	const int shift = bit & 7;
+	uint64_t v;
+	memcpy( &v, p, sizeof( v ) );
+	v >>= shift;
+	if ( shift != 0 ) {
+		v |= uint64_t( p[ 8 ] ) << ( 64 - shift );
+	}
+	return v;
+}
+
+/* the first origin x' in x .. xMax - 1 at which bits rowBit + x' + first .. rowBit + x' + first + count - 1
+   of a bit_enable() bit array are all clear, or xMax; count is 1 .. 64. 64 origins are tested at once:
+   bit t of fit is set when the count bits from bit t of the 128 bit window free are all set */
+static inline int NextFreeRun( const byte *bits, int rowBit, int x, int xMax, int first, int count ){
+	while ( x < xMax )
+	{
+		const int bit = rowBit + x + first;
+		const uint64_t free0 = ~LoadBits64( bits, bit );
+		const uint64_t free1 = ~LoadBits64( bits, bit + 64 );
+		uint64_t fit = free0;
+		for ( int k = 1; k < count; ++k )
+			fit &= ( free0 >> k ) | ( free1 << ( 64 - k ) );
+		if ( xMax - x < 64 ) {
+			fit &= ( uint64_t( 1 ) << ( xMax - x ) ) - 1;
+		}
+		if ( fit != 0 ) {
+			return x + std::countr_zero( fit );
+		}
+		x += 64;
+	}
+	return xMax;
+}
+
+/* the lowest clear bit index in first .. last of a bit_enable() bit array, or -1 */
+static inline int LowestClearBit( const byte *bits, int first, int last ){
+	while ( first <= last )
+	{
+		const int count = std::min( last - first + 1, 64 );
+		uint64_t v = ~LoadBits64( bits, first );
+		if ( count < 64 ) {
+			v &= ( uint64_t( 1 ) << count ) - 1;
+		}
+		if ( v != 0 ) {
+			return first + std::countr_zero( v );
+		}
+		first += 64;
+	}
+	return -1;
+}
+
+
+
+/*
    TestOutLightmapStamp()
    tests a stamp on a given lightmap for validity
  */
 
-static bool TestOutLightmapStamp( rawLightmap_t *lm, int lightmapNum, outLightmap_t *olm, int x, int y ){
+static bool TestOutLightmapStamp( rawLightmap_t *lm, int lightmapNum, outLightmap_t *olm, int x, int y, const StampMask *mask = nullptr ){
 	/* bounds check */
 	if ( x < 0 || y < 0 || ( x + lm->w ) > olm->customWidth || ( y + lm->h ) > olm->customHeight ) {
 		return false;
@@ -1708,6 +1809,24 @@ static bool TestOutLightmapStamp( rawLightmap_t *lm, int lightmapNum, outLightma
 		}
 		return true;
 	}
+
+#if STAMP_MASK_TEST
+	/* test the stamp 64 luxels at a time (same result as the loop below) */
+	if ( mask != nullptr ) {
+		const uint64_t *row = mask->rows.data();
+		for ( int sy = 0; sy < lm->h; ++sy )
+		{
+			const int bit = ( y + sy ) * olm->customWidth + x;
+			for ( int c = 0; c < mask->words; ++c, ++row )
+			{
+				if ( *row != 0 && ( LoadBits64( olm->lightBits, bit + c * 64 ) & *row ) != 0 ) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+#endif
 
 	/* test the stamp */
 	for ( int sy = 0; sy < lm->h; ++sy )
@@ -1769,8 +1888,8 @@ static void SetupOutLightmap( rawLightmap_t *lm, outLightmap_t *olm ){
 	olm->freeLuxels = olm->customWidth * olm->customHeight;
 	olm->numShaders = 0;
 
-	/* allocate buffers */
-	olm->lightBits = safe_calloc( ( olm->customWidth * olm->customHeight / 8 ) + 8 );
+	/* allocate buffers (padded: FindOutLightmaps() reads up to 128 bits + 8 bytes past a row's luxels) */
+	olm->lightBits = safe_calloc( ( olm->customWidth * olm->customHeight / 8 ) + 32 );
 	olm->bspLightBytes = safe_calloc( olm->customWidth * olm->customHeight * sizeof( *olm->bspLightBytes ) );
 	if ( deluxemap ) {
 		olm->bspDirBytes = safe_calloc( olm->customWidth * olm->customHeight * sizeof( *olm->bspDirBytes ) );
@@ -1814,6 +1933,14 @@ static void FindOutLightmaps( rawLightmap_t *lm, bool fastAllocate ){
 			continue;
 		}
 
+		/* the luxels this lightmap uses, for testing stamps quickly */
+		StampMask stampMask;
+		const StampMask *mask = nullptr;
+		if ( !lm->solid[ lightmapNum ] ) {
+			stampMask.build( lm, lightmapNum );
+			mask = &stampMask;
+		}
+
 		/* if this is a styled lightmap, try some normalized locations first */
 		ok = false;
 		if ( lightmapNum > 0 && outLightmaps != nullptr ) {
@@ -1841,7 +1968,7 @@ static void FindOutLightmaps( rawLightmap_t *lm, bool fastAllocate ){
 					if ( j == 0 ) {
 						x = lm->lightmapX[ 0 ];
 						y = lm->lightmapY[ 0 ];
-						ok = TestOutLightmapStamp( lm, lightmapNum, olm, x, y );
+						ok = TestOutLightmapStamp( lm, lightmapNum, olm, x, y, mask );
 					}
 
 					/* try shifting */
@@ -1853,7 +1980,7 @@ static void FindOutLightmaps( rawLightmap_t *lm, bool fastAllocate ){
 							{
 								x = lm->lightmapX[ 0 ] + sx * ( olm->customWidth >> 1 );  //%	lm->w;
 								y = lm->lightmapY[ 0 ] + sy * ( olm->customHeight >> 1 ); //%	lm->h;
-								ok = TestOutLightmapStamp( lm, lightmapNum, olm, x, y );
+								ok = TestOutLightmapStamp( lm, lightmapNum, olm, x, y, mask );
 
 								if ( ok ) {
 									break;
@@ -1939,8 +2066,31 @@ static void FindOutLightmaps( rawLightmap_t *lm, bool fastAllocate ){
 				{
 					for ( x = 0; x < xMax; x += xIncrement )
 					{
+#if STAMP_MASK_TEST
+						/* skip origins that can't fit, to the next one that might (the first fit found is unchanged) */
+						{
+							int next = x;
+							const int rowBit = y * olm->customWidth;
+							if ( lm->solid[ lightmapNum ] ) {
+								/* 1x1 stamp: the next free luxel in this row (origins past customWidth - w fail the bounds check) */
+								const int last = olm->customWidth - lm->w;
+								const int free = x <= last ? LowestClearBit( olm->lightBits, rowBit + x, rowBit + last ) : -1;
+								next = free >= 0 ? free - rowBit : xMax;
+							}
+							else if ( mask != nullptr && mask->runRow >= 0 ) {
+								/* origins where the run (or its first 64 luxels) covers a used luxel fail */
+								const int runBit = ( y + mask->runRow ) * olm->customWidth;
+								next = NextFreeRun( olm->lightBits, runBit, x, xMax, mask->runFirst, std::min( mask->runLast - mask->runFirst + 1, 64 ) );
+							}
+							if ( next > x ) {
+								/* the origins tested are multiples of xIncrement */
+								x = ( ( next + xIncrement - 1 ) / xIncrement ) * xIncrement - xIncrement;
+								continue;
+							}
+						}
+#endif
 						/* find a fine tract of lauhnd */
-						ok = TestOutLightmapStamp( lm, lightmapNum, olm, x, y );
+						ok = TestOutLightmapStamp( lm, lightmapNum, olm, x, y, mask );
 
 						if ( ok ) {
 							break;

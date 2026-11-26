@@ -193,6 +193,43 @@ void SmoothNormals(){
 	Pacifier pacifier( numBSPDrawVerts );
 	Timer timer;
 
+	/* bucket the vertexes in a grid of SMOOTH_CELL_SIZE cells, sorted by cell, then index, so the
+	   coincident vertex search only visits nearby vertexes instead of all later ones (same result:
+	   candidates are visited in index order). vertexes with non-finite positions never compare equal,
+	   not even to themselves; the few far out of the grid's range are compared with each other */
+	constexpr float SMOOTH_CELL_SIZE = 8;
+	const auto cellCoord = []( float v ){
+		return int64_t( std::floor( v / SMOOTH_CELL_SIZE ) );
+	};
+	const auto cellKey = []( int64_t x, int64_t y, int64_t z ){
+		return ( uint64_t( x + ( 1 << 20 ) ) << 42 ) | ( uint64_t( y + ( 1 << 20 ) ) << 21 ) | uint64_t( z + ( 1 << 20 ) );
+	};
+	const auto finitePosition = []( const Vector3& v ){
+		return std::isfinite( v[ 0 ] ) && std::isfinite( v[ 1 ] ) && std::isfinite( v[ 2 ] );
+	};
+	/* floats at or above 1e6 are 0.0625 apart, so they never compare equal to ones below */
+	const auto inGrid = []( const Vector3& v ){
+		return std::fabs( v[ 0 ] ) < 1e6f && std::fabs( v[ 1 ] ) < 1e6f && std::fabs( v[ 2 ] ) < 1e6f;
+	};
+	std::vector<std::pair<uint64_t, int>> cells;
+	std::vector<int> farVerts;
+	cells.reserve( numBSPDrawVerts );
+	for ( int i = 0; i < numBSPDrawVerts; ++i )
+	{
+		const Vector3& xyz = yDrawVerts[ i ].xyz;
+		if ( smoothed[ i ] || !finitePosition( xyz ) ) {
+			continue;
+		}
+		if ( inGrid( xyz ) ) {
+			cells.emplace_back( cellKey( cellCoord( xyz[ 0 ] ), cellCoord( xyz[ 1 ] ), cellCoord( xyz[ 2 ] ) ), i );
+		}
+		else{
+			farVerts.push_back( i );
+		}
+	}
+	std::sort( cells.begin(), cells.end() );
+	std::vector<int> candidates;
+
 	/* go through the list of vertexes */
 	for ( int i = 0; i < numBSPDrawVerts; ++i )
 	{
@@ -200,7 +237,7 @@ void SmoothNormals(){
 		++pacifier;
 
 		/* already smoothed? */
-		if ( smoothed[ i ] ) {
+		if ( smoothed[ i ] || !finitePosition( yDrawVerts[ i ].xyz ) ) {
 			continue;
 		}
 
@@ -209,9 +246,44 @@ void SmoothNormals(){
 		int numVerts = 0;
 		int numVotes = 0;
 
-		/* build a table of coincident vertexes */
-		for ( int j = i; j < numBSPDrawVerts && numVerts < MAX_SAMPLES; ++j )
+		/* gather the vertexes from i on in the cells within twice the compare epsilon */
+		candidates.clear();
+		if ( !inGrid( yDrawVerts[ i ].xyz ) ) {
+			candidates.assign( std::lower_bound( farVerts.begin(), farVerts.end(), i ), farVerts.end() );
+		}
+		else
 		{
+			const Vector3& xyz = yDrawVerts[ i ].xyz;
+			const float range = 2 * EQUAL_EPSILON;
+			int64_t lo[ 3 ], hi[ 3 ];
+			for ( int k = 0; k < 3; ++k )
+			{
+				lo[ k ] = cellCoord( xyz[ k ] - range );
+				hi[ k ] = cellCoord( xyz[ k ] + range );
+			}
+			int cellsVisited = 0;
+			for ( int64_t x = lo[ 0 ]; x <= hi[ 0 ]; ++x )
+				for ( int64_t y = lo[ 1 ]; y <= hi[ 1 ]; ++y )
+					for ( int64_t z = lo[ 2 ]; z <= hi[ 2 ]; ++z )
+					{
+						const uint64_t key = cellKey( x, y, z );
+						auto it = std::lower_bound( cells.begin(), cells.end(), std::pair<uint64_t, int>( key, i ) );
+						for ( ; it != cells.end() && it->first == key; ++it )
+							candidates.push_back( it->second );
+						++cellsVisited;
+					}
+			if ( cellsVisited > 1 ) {
+				std::sort( candidates.begin(), candidates.end() );
+			}
+		}
+
+		/* build a table of coincident vertexes */
+		for ( const int j : candidates )
+		{
+			if ( numVerts >= MAX_SAMPLES ) {
+				break;
+			}
+
 			/* already smoothed? */
 			if ( smoothed[ j ] ) {
 				continue;
