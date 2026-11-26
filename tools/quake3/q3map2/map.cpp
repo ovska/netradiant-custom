@@ -855,6 +855,21 @@ void AddGeneratedBrush( entity_t& mapEnt, const std::vector<generatedSide_t>& si
 		side.planenum = FindFloatPlane( Plane3f( gs.plane ) );
 		side.vecs[0] = gs.vecs[0];
 		side.vecs[1] = gs.vecs[1];
+		/* bp maps take st from texMat instead of vecs (see DrawSurfaceForSide): express each vec in the face's
+		   axis base, the part along the normal is constant on the face; bp st is normalized, vecs are in texels */
+		if ( g_brushType == EBrushType::Bp ) {
+			const plane_t& plane = mapplanes[ side.planenum ];
+			Vector3 texX, texY;
+			ComputeAxisBase( plane.normal(), texX, texY );
+			const float size[ 2 ] = { float( std::max( 1, gs.shaderInfo->shaderWidth ) ), float( std::max( 1, gs.shaderInfo->shaderHeight ) ) };
+			for ( int i = 0; i < 2; ++i )
+			{
+				const Vector3 vec = gs.vecs[ i ].vec3();
+				side.texMat[ i ] = Vector3( vector3_dot( vec, texX ),
+				                            vector3_dot( vec, texY ),
+				                            vector3_dot( vec, plane.normal() ) * plane.dist() + gs.vecs[ i ][ 3 ] ) / size[ i ];
+			}
+		}
 		side.shaderInfo = gs.shaderInfo;
 		side.surfaceFlags = gs.shaderInfo->surfaceFlags;
 		side.contentFlags = gs.shaderInfo->contentFlags;
