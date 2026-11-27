@@ -1204,155 +1204,166 @@ static void CullSides( entity_t& e ){
 	g_numHiddenFaces = 0;
 	g_numCoinFaces = 0;
 
-	/* brush interator 1 */
-	for ( brushlist_t::iterator b1 = e.brushes.begin(); b1 != e.brushes.end(); ++b1 )
+	/* the brush pairs whose bounds touch, found by sweeping along x instead of testing every pair,
+	   then visited in the order the nested brush loops visit them, as culling depends on that order */
+	std::vector<brush_t*> brushes;
+	for ( brush_t& b : e.brushes )
+		brushes.push_back( &b );
+
+	std::vector<int> byMinX;
+	for ( size_t i = 0; i < brushes.size(); ++i ) {
+		const MinMax& minmax = brushes[ i ]->minmax;
+		/* minmax.test() never passes for NaN bounds, so leaving them out changes nothing */
+		if ( !brushes[ i ]->sides.empty() && !std::isnan( minmax.mins.x() ) && !std::isnan( minmax.maxs.x() ) ) {
+			byMinX.push_back( i );
+		}
+	}
+	std::ranges::sort( byMinX, {}, [&]( int i ){ return brushes[ i ]->minmax.mins.x(); } );
+
+	std::vector<std::pair<int, int>> pairs;
+	for ( size_t k = 0; k < byMinX.size(); ++k ) {
+		const brush_t& a = *brushes[ byMinX[ k ] ];
+		for ( size_t m = k + 1; m < byMinX.size() && brushes[ byMinX[ m ] ]->minmax.mins.x() <= a.minmax.maxs.x(); ++m ) {
+			if ( a.minmax.test( brushes[ byMinX[ m ] ]->minmax ) ) {
+				pairs.emplace_back( std::minmax( byMinX[ k ], byMinX[ m ] ) );
+			}
+		}
+	}
+	std::ranges::sort( pairs );
+
+
+	for ( const auto [ i1, i2 ] : pairs )
 	{
-		/* sides check */
-		if ( b1->sides.empty() ) {
+		brush_t *b1 = brushes[ i1 ];
+		brush_t *b2 = brushes[ i2 ];
+
+		/* original check */
+		if ( b1->original == b2->original && b1->original != nullptr ) {
 			continue;
 		}
 
-		/* brush iterator 2 */
-		for ( brushlist_t::iterator b2 = std::next( b1 ); b2 != e.brushes.end(); ++b2 )
+		/* cull inside sides */
+		for ( side_t& side : b1->sides )
+			SideInBrush( side, *b2 );
+		for ( side_t& side : b2->sides )
+			SideInBrush( side, *b1 );
+
+		/* side iterator 1 */
+		for ( side_t& side1 : b1->sides )
 		{
-			/* sides check */
-			if ( b2->sides.empty() ) {
+			/* winding check */
+			winding_t& w1 = side1.winding;
+			if ( w1.empty() ) {
+				continue;
+			}
+			const int numPoints = w1.size();
+			if ( side1.shaderInfo == nullptr ) {
 				continue;
 			}
 
-			/* original check */
-			if ( b1->original == b2->original && b1->original != nullptr ) {
-				continue;
-			}
-
-			/* bbox check */
-			if ( !b1->minmax.test( b2->minmax ) ) {
-				continue;
-			}
-
-			/* cull inside sides */
-			for ( side_t& side : b1->sides )
-				SideInBrush( side, *b2 );
-			for ( side_t& side : b2->sides )
-				SideInBrush( side, *b1 );
-
-			/* side iterator 1 */
-			for ( side_t& side1 : b1->sides )
+			/* side iterator 2 */
+			for ( side_t& side2 : b2->sides )
 			{
 				/* winding check */
-				winding_t& w1 = side1.winding;
-				if ( w1.empty() ) {
+				winding_t& w2 = side2.winding;
+				if ( w2.empty() ) {
 					continue;
 				}
-				const int numPoints = w1.size();
-				if ( side1.shaderInfo == nullptr ) {
+				if ( side2.shaderInfo == nullptr ) {
+					continue;
+				}
+				if ( w1.size() != w2.size() ) {
+					continue;
+				}
+				if ( side1.culled && side2.culled ) {
 					continue;
 				}
 
-				/* side iterator 2 */
-				for ( side_t& side2 : b2->sides )
+				/* compare planes */
+				if ( ( side1.planenum & ~0x00000001 ) != ( side2.planenum & ~0x00000001 ) ) {
+					continue;
+				}
+
+				/* get autosprite and polygonoffset status */
+				if ( side1.shaderInfo->autosprite || side1.shaderInfo->polygonOffset ) {
+					continue;
+				}
+				if ( side2.shaderInfo->autosprite || side2.shaderInfo->polygonOffset ) {
+					continue;
+				}
+
+				/* find first common point */
+				first = -1;
+				for ( k = 0; k < numPoints; ++k )
 				{
-					/* winding check */
-					winding_t& w2 = side2.winding;
-					if ( w2.empty() ) {
-						continue;
+					if ( VectorCompare( w1[ 0 ], w2[ k ] ) ) {
+						first = k;
+						break;
 					}
-					if ( side2.shaderInfo == nullptr ) {
-						continue;
-					}
-					if ( w1.size() != w2.size() ) {
-						continue;
-					}
-					if ( side1.culled && side2.culled ) {
-						continue;
-					}
-
-					/* compare planes */
-					if ( ( side1.planenum & ~0x00000001 ) != ( side2.planenum & ~0x00000001 ) ) {
-						continue;
-					}
-
-					/* get autosprite and polygonoffset status */
-					if ( side1.shaderInfo->autosprite || side1.shaderInfo->polygonOffset ) {
-						continue;
-					}
-					if ( side2.shaderInfo->autosprite || side2.shaderInfo->polygonOffset ) {
-						continue;
-					}
-
-					/* find first common point */
-					first = -1;
-					for ( k = 0; k < numPoints; ++k )
-					{
-						if ( VectorCompare( w1[ 0 ], w2[ k ] ) ) {
-							first = k;
-							break;
-						}
-					}
-					if ( first == -1 ) {
-						continue;
-					}
-
-					/* find second common point (regardless of winding order) */
-					second = ( ( first + 1 ) < numPoints )? ( first + 1 ) : 0;
-					dir = 0;
-					if ( vector3_equal_epsilon( w1[ 1 ], w2[ second ], CULL_EPSILON ) ) {
-						dir = 1;
-					}
-					else
-					{
-						if ( first > 0 ) {
-							second = first - 1;
-						}
-						else{
-							second = numPoints - 1;
-						}
-						if ( vector3_equal_epsilon( w1[ 1 ], w2[ second ], CULL_EPSILON ) ) {
-							dir = -1;
-						}
-					}
-					if ( dir == 0 ) {
-						continue;
-					}
-
-					/* compare the rest of the points */
-					l = first;
-					for ( k = 0; k < numPoints; ++k )
-					{
-						if ( !vector3_equal_epsilon( w1[ k ], w2[ l ], CULL_EPSILON ) ) {
-							k = 100000;
-						}
-
-						l += dir;
-						if ( l < 0 ) {
-							l = numPoints - 1;
-						}
-						else if ( l >= numPoints ) {
-							l = 0;
-						}
-					}
-					if ( k >= 100000 ) {
-						continue;
-					}
-
-					/* cull face 1 */
-					if ( !side2.culled && !( side2.compileFlags & C_TRANSLUCENT ) && !( side2.compileFlags & C_NODRAW ) ) {
-						side1.culled = true;
-						g_numCoinFaces++;
-					}
-
-					if ( side1.planenum == side2.planenum && side1.culled ) {
-						continue;
-					}
-
-					/* cull face 2 */
-					if ( !side1.culled && !( side1.compileFlags & C_TRANSLUCENT ) && !( side1.compileFlags & C_NODRAW ) ) {
-						side2.culled = true;
-						g_numCoinFaces++;
-					}
-
-					// TODO ? this culls only one of face-to-face windings; SideInBrush culls both tho; is this needed at all or should be improved?
 				}
+				if ( first == -1 ) {
+					continue;
+				}
+
+				/* find second common point (regardless of winding order) */
+				second = ( ( first + 1 ) < numPoints )? ( first + 1 ) : 0;
+				dir = 0;
+				if ( vector3_equal_epsilon( w1[ 1 ], w2[ second ], CULL_EPSILON ) ) {
+					dir = 1;
+				}
+				else
+				{
+					if ( first > 0 ) {
+						second = first - 1;
+					}
+					else{
+						second = numPoints - 1;
+					}
+					if ( vector3_equal_epsilon( w1[ 1 ], w2[ second ], CULL_EPSILON ) ) {
+						dir = -1;
+					}
+				}
+				if ( dir == 0 ) {
+					continue;
+				}
+
+				/* compare the rest of the points */
+				l = first;
+				for ( k = 0; k < numPoints; ++k )
+				{
+					if ( !vector3_equal_epsilon( w1[ k ], w2[ l ], CULL_EPSILON ) ) {
+						k = 100000;
+					}
+
+					l += dir;
+					if ( l < 0 ) {
+						l = numPoints - 1;
+					}
+					else if ( l >= numPoints ) {
+						l = 0;
+					}
+				}
+				if ( k >= 100000 ) {
+					continue;
+				}
+
+				/* cull face 1 */
+				if ( !side2.culled && !( side2.compileFlags & C_TRANSLUCENT ) && !( side2.compileFlags & C_NODRAW ) ) {
+					side1.culled = true;
+					g_numCoinFaces++;
+				}
+
+				if ( side1.planenum == side2.planenum && side1.culled ) {
+					continue;
+				}
+
+				/* cull face 2 */
+				if ( !side1.culled && !( side1.compileFlags & C_TRANSLUCENT ) && !( side1.compileFlags & C_NODRAW ) ) {
+					side2.culled = true;
+					g_numCoinFaces++;
+				}
+
+				// TODO ? this culls only one of face-to-face windings; SideInBrush culls both tho; is this needed at all or should be improved?
 			}
 		}
 	}

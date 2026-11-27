@@ -30,11 +30,150 @@
 
 /* dependencies */
 #include "q3map2.h"
+#include "qthreads.h"
+#include <atomic>
+#include <thread>
 
 
 
 static int c_faceLeafs;
 
+
+
+/*
+   PlaneSplitCounts
+   for each distinct plane of a face list: how many faces lie on it (facing), and how the other
+   faces lie against it (splits, front, back), exactly as WindingOnPlaneSide() classifies them
+ */
+
+class PlaneSplitCounts
+{
+public:
+	struct Counts
+	{
+		int splits = 0;
+		int facing = 0;
+		int front = 0;
+		int back = 0;
+	};
+private:
+	struct FaceBox
+	{
+		int planenum;
+		bool hasBox;
+		Vector3 mins, maxs;
+		double margin; /* more than WindingOnPlaneSide()'s float rounding for points this far out */
+		const winding_t *w;
+	};
+	std::vector<FaceBox> m_faces;
+	std::vector<int> m_planes; /* distinct planenums, in order of first appearance */
+	std::vector<Counts> m_counts;
+	static inline std::vector<int> s_slot; /* planenum -> index in m_planes, -1 when not in the list */
+
+	/* WindingOnPlaneSide(), skipped when the face's bounds are clearly on one side */
+	static EPlaneSide FaceSide( const FaceBox& f, const Plane3f& plane ){
+		if ( f.hasBox ) {
+			double lo = -double( plane.dist() ), hi = lo;
+			for ( int i = 0; i < 3; ++i ) {
+				const double n = plane.normal()[i];
+				if ( n > 0 ) {
+					lo += n * f.mins[i];
+					hi += n * f.maxs[i];
+				}
+				else{
+					lo += n * f.maxs[i];
+					hi += n * f.mins[i];
+				}
+			}
+			if ( lo - f.margin > ON_EPSILON ) {
+				return eSideFront;
+			}
+			if ( hi + f.margin < -ON_EPSILON ) {
+				return eSideBack;
+			}
+		}
+		return WindingOnPlaneSide( *f.w, plane );
+	}
+
+	void countPlane( size_t slot ){
+		const int planenum = m_planes[ slot ];
+		const Plane3f& plane = mapplanes[ planenum ].plane;
+		Counts& c = m_counts[ slot ];
+		for ( const FaceBox& f : m_faces ) {
+			if ( f.planenum == planenum ) {
+				continue; /* counted as facing */
+			}
+			const EPlaneSide side = FaceSide( f, plane );
+			if ( side == eSideCross ) {
+				c.splits++;
+			}
+			else if ( side == eSideFront ) {
+				c.front++;
+			}
+			else if ( side == eSideBack ) {
+				c.back++;
+			}
+		}
+	}
+public:
+	explicit PlaneSplitCounts( const facelist_t& list ){
+		if ( s_slot.size() < mapplanes.size() ) {
+			s_slot.resize( mapplanes.size(), -1 );
+		}
+		for ( const face_t& face : list ) {
+			FaceBox& f = m_faces.emplace_back( FaceBox{ .planenum = face.planenum, .hasBox = !face.w.empty(), .w = &face.w } );
+			if ( f.hasBox ) {
+				MinMax minmax;
+				WindingExtendBounds( face.w, minmax );
+				f.mins = minmax.mins;
+				f.maxs = minmax.maxs;
+				float far = 0;
+				for ( int i = 0; i < 3; ++i ) {
+					far = std::max( { far, std::fabs( f.mins[i] ), std::fabs( f.maxs[i] ) } );
+				}
+				f.margin = 0.01 + 4e-6 * far;
+			}
+			int& slot = s_slot[ face.planenum ];
+			if ( slot < 0 ) {
+				slot = m_planes.size();
+				m_planes.push_back( face.planenum );
+				m_counts.emplace_back();
+			}
+			m_counts[ slot ].facing++;
+		}
+
+		/* big lists near the top of the tree: count the planes on several threads */
+		const size_t work = m_planes.size() * m_faces.size();
+		const int threads = std::min<size_t>( std::max( numthreads, 1 ), work / 4000000 + 1 );
+		if ( threads > 1 ) {
+			std::atomic<size_t> next = 0;
+			const auto worker = [&](){
+				for ( size_t slot; ( slot = next.fetch_add( 1, std::memory_order_relaxed ) ) < m_planes.size(); )
+					countPlane( slot );
+			};
+			std::vector<std::thread> pool;
+			for ( int i = 1; i < threads; ++i )
+				pool.emplace_back( worker );
+			worker();
+			for ( std::thread& t : pool )
+				t.join();
+		}
+		else{
+			for ( size_t slot = 0; slot < m_planes.size(); ++slot )
+				countPlane( slot );
+		}
+	}
+	~PlaneSplitCounts(){
+		for ( const int planenum : m_planes )
+			s_slot[ planenum ] = -1;
+	}
+	PlaneSplitCounts( const PlaneSplitCounts& ) = delete;
+	PlaneSplitCounts& operator=( const PlaneSplitCounts& ) = delete;
+
+	const Counts& get( int planenum ) const {
+		return m_counts[ s_slot[ planenum ] ];
+	}
+};
 
 
 /*
@@ -70,38 +209,14 @@ static void SelectSplitPlaneNum( const node_t *node, const facelist_t& list, int
 	int bestValue = -99999;
 	const face_t *bestSplit = nullptr;
 
-
-	// div0: this check causes detail/structural mixes
-	//for( face_t& split : list )
-	//	split.checked = false;
+	/* the split counts only depend on the plane, so count once per distinct plane;
+	   faces on one plane still get their own value below (priority, area) */
+	const PlaneSplitCounts counts( list );
 
 	for ( const face_t& split : list )
 	{
-		//if ( split->checked )
-		//	continue;
-
 		const plane_t& plane = mapplanes[ split.planenum ];
-		int splits = 0;
-		int facing = 0;
-		int front = 0;
-		int back = 0;
-		for ( const face_t& check : list ) {
-			if ( check.planenum == split.planenum ) {
-				facing++;
-				//check->checked = true;	// won't need to test this plane again
-				continue;
-			}
-			const EPlaneSide side = WindingOnPlaneSide( check.w, plane.plane );
-			if ( side == eSideCross ) {
-				splits++;
-			}
-			else if ( side == eSideFront ) {
-				front++;
-			}
-			else if ( side == eSideBack ) {
-				back++;
-			}
-		}
+		const auto [ splits, facing, front, back ] = counts.get( split.planenum );
 
 		int value;
 		if ( bspAlternateSplitWeights ) {

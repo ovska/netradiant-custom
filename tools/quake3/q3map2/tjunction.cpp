@@ -32,6 +32,8 @@
 #include "q3map2.h"
 #include "tjunction.h"
 #include <ranges>
+#include <unordered_map>
+#include <climits>
 
 
 
@@ -63,12 +65,111 @@ struct originalEdge_t
 	bspDrawVert_t *dv2;
 };
 
+// these should be whatever epsilon we actually expect,
+// plus SNAP_INT_TO_FLOAT
+#define LINE_POSITION_EPSILON   0.25f
+#define POINT_ON_LINE_EPSILON   0.25
+
 namespace
 {
 std::vector<originalEdge_t> originalEdges;
 
 std::vector<edgeLine_t> edgeLines;
 
+/* AddEdge looks for the first edge line that both points lie on. to avoid testing every line:
+   lines along an exact axis (normals along the other two axes) are found in edgeLineCells,
+   keyed by the axis and the floor of their two other coordinates; all other lines are listed
+   in otherEdgeLines and still tested one by one. both list line indexes in increasing order. */
+std::unordered_map<uint64_t, std::vector<int>> edgeLineCells;
+std::vector<int> otherEdgeLines;
+
+constexpr int EDGE_CELL_RANGE = 1 << 20; /* cell coordinates must fit in 21 bits */
+}
+
+static uint64_t EdgeLineCellKey( int axis, int cb, int cc ){
+	return ( uint64_t( axis ) << 42 ) | ( uint64_t( cb + EDGE_CELL_RANGE ) << 21 ) | uint64_t( cc + EDGE_CELL_RANGE );
+}
+
+static bool EdgeLineCoordInRange( float f ){
+	return std::fabs( f ) < EDGE_CELL_RANGE - 2;
+}
+
+/* returns the axis an exact axial normal points along, or -1 */
+static int ExactAxis( const Vector3& v ){
+	for ( int i = 0; i < 3; ++i )
+		if ( std::fabs( v[i] ) == 1 && v[( i + 1 ) % 3] == 0 && v[( i + 2 ) % 3] == 0 )
+			return i;
+	return -1;
+}
+
+static void IndexEdgeLine( int index ){
+	const edgeLine_t& e = edgeLines[ index ];
+	const int axis = ExactAxis( e.dir );
+	if ( axis >= 0 ) {
+		const int b = ( axis + 1 ) % 3, c = ( axis + 2 ) % 3;
+		const int a1 = ExactAxis( e.normal1 ), a2 = ExactAxis( e.normal2 );
+		/* with normals along b and c, vector3_dot( v, normal ) is exactly +-v[b] or +-v[c],
+		   so a point is on the line when its b and c are within POINT_ON_LINE_EPSILON of the origin's */
+		if ( ( ( a1 == b && a2 == c ) || ( a1 == c && a2 == b ) )
+		  && EdgeLineCoordInRange( e.origin[b] ) && EdgeLineCoordInRange( e.origin[c] ) ) {
+			edgeLineCells[ EdgeLineCellKey( axis, std::floor( e.origin[b] ), std::floor( e.origin[c] ) ) ].push_back( index );
+			return;
+		}
+	}
+	otherEdgeLines.push_back( index );
+}
+
+static bool PointsOnEdgeLine( const Vector3& v1, const Vector3& v2, const edgeLine_t& e ){
+	return float_equal_epsilon( vector3_dot( v1, e.normal1 ), e.dist1, POINT_ON_LINE_EPSILON )
+	    && float_equal_epsilon( vector3_dot( v1, e.normal2 ), e.dist2, POINT_ON_LINE_EPSILON )
+	    && float_equal_epsilon( vector3_dot( v2, e.normal1 ), e.dist1, POINT_ON_LINE_EPSILON )
+	    && float_equal_epsilon( vector3_dot( v2, e.normal2 ), e.dist2, POINT_ON_LINE_EPSILON );
+}
+
+/* returns the lowest index of an edge line that v1 and v2 lie on, or -1 */
+static int FindEdgeLine( const Vector3& v1, const Vector3& v2 ){
+	int best = INT_MAX;
+	if ( EdgeLineCoordInRange( v1[0] ) && EdgeLineCoordInRange( v1[1] ) && EdgeLineCoordInRange( v1[2] ) ) {
+		/* a line found here has its other two coordinates within 0.25 of v1's; 0.3 leaves room for rounding */
+		for ( int axis = 0; axis < 3; ++axis ) {
+			const int b = ( axis + 1 ) % 3, c = ( axis + 2 ) % 3;
+			const int b0 = std::floor( v1[b] - 0.3 ), b1 = std::floor( v1[b] + 0.3 );
+			const int c0 = std::floor( v1[c] - 0.3 ), c1 = std::floor( v1[c] + 0.3 );
+			for ( int cb = b0; cb <= b1; ++cb ) {
+				for ( int cc = c0; cc <= c1; ++cc ) {
+					const auto it = edgeLineCells.find( EdgeLineCellKey( axis, cb, cc ) );
+					if ( it == edgeLineCells.end() )
+						continue;
+					for ( const int i : it->second ) {
+						if ( i >= best )
+							break;
+						if ( PointsOnEdgeLine( v1, v2, edgeLines[ i ] ) )
+							best = i;
+					}
+				}
+			}
+		}
+	}
+	else{ /* never indexed by these cells: test every line */
+		for ( size_t i = 0; i < edgeLines.size(); ++i )
+			if ( PointsOnEdgeLine( v1, v2, edgeLines[ i ] ) )
+				return i;
+		return -1;
+	}
+
+	for ( const int i : otherEdgeLines ) {
+		if ( i >= best )
+			break;
+		if ( PointsOnEdgeLine( v1, v2, edgeLines[ i ] ) ) {
+			best = i;
+			break;
+		}
+	}
+	return best == INT_MAX ? -1 : best;
+}
+
+namespace
+{
 int c_degenerateEdges;
 int c_addedVerts;
 int c_totalVerts;
@@ -76,11 +177,6 @@ int c_totalVerts;
 int c_natural, c_rotate, c_cant;
 int c_broken;
 }
-
-// these should be whatever epsilon we actually expect,
-// plus SNAP_INT_TO_FLOAT
-#define LINE_POSITION_EPSILON   0.25f
-#define POINT_ON_LINE_EPSILON   0.25
 
 /*
    ====================
@@ -131,18 +227,12 @@ static int AddEdge( bspDrawVert_t& dv1, bspDrawVert_t& dv2, bool createNonAxial 
 		}
 	}
 
-	for ( edgeLine_t& e : edgeLines ) {
-		if ( !float_equal_epsilon( vector3_dot( v1, e.normal1 ), e.dist1, POINT_ON_LINE_EPSILON )
-		  || !float_equal_epsilon( vector3_dot( v1, e.normal2 ), e.dist2, POINT_ON_LINE_EPSILON )
-		  || !float_equal_epsilon( vector3_dot( v2, e.normal1 ), e.dist1, POINT_ON_LINE_EPSILON )
-		  || !float_equal_epsilon( vector3_dot( v2, e.normal2 ), e.dist2, POINT_ON_LINE_EPSILON ) ) {
-			continue;
-		}
-
+	if ( const int found = FindEdgeLine( v1, v2 ); found >= 0 ) {
 		// this is the edge
+		edgeLine_t& e = edgeLines[ found ];
 		InsertPointOnEdge( v1, e );
 		InsertPointOnEdge( v2, e );
-		return &e - &edgeLines[0];
+		return found;
 	}
 
 	// create a new edge
@@ -158,6 +248,7 @@ static int AddEdge( bspDrawVert_t& dv1, bspDrawVert_t& dv2, bool createNonAxial 
 	InsertPointOnEdge( v1, e );
 	InsertPointOnEdge( v2, e );
 
+	IndexEdgeLine( edgeLines.size() - 1 );
 	return edgeLines.size() - 1;
 }
 
@@ -569,6 +660,8 @@ void FixTJunctions( const entity_t& ent ){
 	}
 
 	edgeLines.clear();
+	edgeLineCells.clear();
+	otherEdgeLines.clear();
 
 	/* emit some statistics */
 	Sys_FPrintf( SYS_VRB, "%9d verts added for T-junctions\n", c_addedVerts );
