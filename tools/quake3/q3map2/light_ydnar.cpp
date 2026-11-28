@@ -3102,7 +3102,7 @@ void GpuPrepareLights(){
  */
 
 static bool GpuIlluminateRawLightmap( rawLightmap_t *lm, const trace_t& trace, bool hybrid = false ){
-	if ( !gpuLighting || deluxemap || lightRandomSamples || lightSamples > 4 || GpuFailed() ) {
+	if ( !gpuLighting || deluxemap || lightRandomSamples || lightSamples > GpuMaxLightSamples( true ) || GpuFailed() ) {
 		return false;
 	}
 
@@ -3144,6 +3144,7 @@ static bool GpuIlluminateRawLightmap( rawLightmap_t *lm, const trace_t& trace, b
 	LightTiles tiles;
 	SetupLightTiles( lm, tiles );
 	std::vector<GpuJobLight> jobLights;
+	std::vector<const light_t*> jobLightPointers;
 	std::vector<int> jobTiles;
 	LightRegion region;
 	for ( int i = 0; i < trace.numLights; ++i )
@@ -3154,6 +3155,7 @@ static bool GpuIlluminateRawLightmap( rawLightmap_t *lm, const trace_t& trace, b
 			continue;
 		}
 		GpuJobLight& jl = jobLights.emplace_back();
+		jobLightPointers.push_back( light );
 		jl.light = indexes[ i ];
 		jl.tmpOffset = 0;
 		jl.ax0 = std::max( 0, region.rect.x0 - 1 );
@@ -3204,6 +3206,35 @@ static bool GpuIlluminateRawLightmap( rawLightmap_t *lm, const trace_t& trace, b
 	job.tiles = jobTiles.data();
 	job.tilesW = tiles.tilesW;
 	static_assert( sizeof( SuperLuxel ) == 16 );
+
+	/* the luxels subsampling deeper than the GPU goes: SubsampleRawLuxel_r() of their light, on this
+	   thread and the idle ones (IlluminateRawLightmapLight()'s stamps would subsample them the same) */
+	struct DeepContext
+	{
+		rawLightmap_t *lm;
+		const trace_t *trace;
+		const std::vector<const light_t*> *lights;
+	} deepContext{ lm, &trace, &jobLightPointers };
+	job.subsampleContext = &deepContext;
+	job.subsampleDeep = []( void *context, GpuDeepLuxel *luxels, size_t count ){
+		const DeepContext& c = *static_cast<const DeepContext*>( context );
+		constexpr size_t perBlock = 16;
+		ParallelFor( int( ( count + perBlock - 1 ) / perBlock ), [&]( int block ){
+			trace_t lightTrace = *c.trace;
+			for ( size_t k = block * perBlock; k < std::min( count, ( block + 1 ) * perBlock ); ++k )
+			{
+				GpuDeepLuxel& d = luxels[ k ];
+				lightTrace.light = ( *c.lights )[ d.light ];
+				SuperLuxel luxel;
+				luxel.value = Vector3( d.value[ 0 ], d.value[ 1 ], d.value[ 2 ] );
+				luxel.count = d.value[ 3 ];
+				SubsampleRawLuxel_r( c.lm, &lightTrace, c.lm->getSuperOrigin( d.x, d.y ), d.x, d.y, 0.25f * lightSamplesSearchBoxSize, luxel, nullptr );
+				for ( int i = 0; i < 3; ++i )
+					d.value[ i ] = luxel.value[ i ];
+				d.value[ 3 ] = luxel.count;
+			}
+		} );
+	};
 
 	/* CPU and GPU side by side: a busy GPU leaves the lightmap to this thread */
 	if ( hybrid ) {

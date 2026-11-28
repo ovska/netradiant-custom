@@ -198,6 +198,18 @@ struct GpuLightmapJob
 	int numLights;
 	const int *tiles;                       /* tile numbers: y * tilesW + x */
 	int tilesW;
+	/* luxels whose subsampling goes deeper than the GPU takes it (GpuMaxLightSamples()) are subsampled by
+	   this, SubsampleRawLuxel_r() on the CPU, between GPU rounds; nullptr: no -samples past the GPU's */
+	void ( *subsampleDeep )( void *context, struct GpuDeepLuxel *luxels, size_t count ) = nullptr;
+	void *subsampleContext = nullptr;
+};
+
+/* a luxel of one light for GpuLightmapJob::subsampleDeep */
+struct GpuDeepLuxel
+{
+	int light;                              /* index in GpuLightmapJob::lights */
+	int x, y;
+	float value[ 4 ];                       /* in: the initial pass value and count (SuperLuxel); out: subsampled */
 };
 
 void GpuSetLights( const std::vector<GpuLight>& lights, const std::vector<float>& windings, const GpuLightParams& params ); /* between passes */
@@ -257,6 +269,9 @@ struct GpuGatherParams
 void GpuGather( const GpuGatherParams& params, const GpuGatherSample *samples, size_t count, GpuGatherOut *outs ); /* thread safe */
 /* lightmaps with fewer gather rays (luxels times vectors) are gathered on the CPU, where they are faster */
 size_t GpuMinGatherRays();
+/* the highest -samples the GPU lights lightmaps with, given a GpuLightmapJob::subsampleDeep for the
+   luxels it leaves to the CPU (with none: the highest it does alone) */
+int GpuMaxLightSamples( bool subsampleDeep );
 
 /* about how many rays callers put in a batch */
 constexpr int GPU_BATCH_RAYS = 1 << 18;

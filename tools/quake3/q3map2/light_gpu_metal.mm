@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -79,9 +80,10 @@ struct LightJob
 	float linearScale;
 	int32_t inlineBudget;
 	uint64_t diagonals;
-	int32_t walkBudget, pad;
+	int32_t walkBudget, gpuSamples;
+	uint64_t deep;
 };
-static_assert( sizeof( LightJob ) == 192 );
+static_assert( sizeof( LightJob ) == 200 );
 static_assert( sizeof( GpuLight ) == 96 );
 static_assert( sizeof( GpuLuxel ) == 32 );
 static_assert( sizeof( GpuJobLight ) == 64 );
@@ -113,11 +115,11 @@ struct Slot
 	Buffer samples, vectors, params, outs;      /* gathers */
 	Buffer values;                              /* gathers: a value per ray */
 	Buffer jobLuxels, jobOuts, jobClusters, jobSurfaces, jobLights, jobTmp, jobSub, jobFlags, jobParams, jobCounters;
-	Buffer jobItems, jobCandidates, jobArgs, jobDiagonals;
-	std::array<const Buffer*, 22> all() const {
+	Buffer jobItems, jobCandidates, jobArgs, jobDiagonals, jobDeep;
+	std::array<const Buffer*, 23> all() const {
 		return { &rays, &hits, &surfaces, &samples, &vectors, &params, &outs, &values,
 		         &jobLuxels, &jobOuts, &jobClusters, &jobSurfaces, &jobLights, &jobTmp, &jobSub, &jobFlags, &jobParams, &jobCounters,
-		         &jobItems, &jobCandidates, &jobArgs, &jobDiagonals };
+		         &jobItems, &jobCandidates, &jobArgs, &jobDiagonals, &jobDeep };
 	}
 };
 
@@ -261,7 +263,14 @@ bool CreatePipelines(){
 	NSError *error = nil;
 	id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
 	if ( library == nil ) {
-		Sys_Warning( "-gpu: the Metal shader did not compile: %s\n", [[error localizedDescription] UTF8String] );
+		/* the first error (the description starts with the warnings) */
+		std::string message = [[error localizedDescription] UTF8String];
+		if ( const size_t e = message.find( "error:" ); e != std::string::npos ) {
+			const size_t lineStart = message.rfind( '\n', e );
+			message = message.substr( lineStart == std::string::npos ? 0 : lineStart + 1 );
+			message = message.substr( 0, message.find( '\n' ) );
+		}
+		Sys_Warning( "-gpu: the Metal shader did not compile: %s\n", message.c_str() );
 		return false;
 	}
 	for ( int k = 0; k < KERNEL_COUNT; ++k )
@@ -530,6 +539,18 @@ size_t GpuMinGatherRays(){
 	return minRays;
 }
 
+/* -samples the GPU subsamples luxels to (env Q3MAP2_DEBUG_GPU_SAMPLES, 1 to 5: MAX_SUBSAMPLE_DEPTH 4 in
+   light_gpu_trace.metal); the GPU is slow at the deep subsampling of the luxels needing more, which the CPU
+   does between rounds (GpuLightmapJob::subsampleDeep): one GPU thread subsamples a whole luxel */
+static int GpuSamplesLimit(){
+	static const int samples = std::clamp( getenv( "Q3MAP2_DEBUG_GPU_SAMPLES" ) != nullptr ? atoi( getenv( "Q3MAP2_DEBUG_GPU_SAMPLES" ) ) : 3, 1, 5 );
+	return samples;
+}
+
+int GpuMaxLightSamples( bool subsampleDeep ){
+	return subsampleDeep ? std::numeric_limits<int>::max() : 4;
+}
+
 void GpuTrace( const GpuRay *rays, GpuHit *hits, size_t count, const int *surfaces, size_t numSurfaces ){
 	if ( count == 0 ) {
 		return;
@@ -680,6 +701,7 @@ const int inlineBudget = getenv( "Q3MAP2_DEBUG_GPU_INLINE" ) != nullptr ? std::m
 /* stamp diagonals a light's walk may visit per supersampling round (env Q3MAP2_DEBUG_GPU_WALK), see light_gpu.cpp */
 const int walkBudget = getenv( "Q3MAP2_DEBUG_GPU_WALK" ) != nullptr ? std::max( 1, atoi( getenv( "Q3MAP2_DEBUG_GPU_WALK" ) ) ) : 256;
 std::atomic<long long> statLimitLightmaps, statFailedLightmaps;
+std::atomic<long long> statDeepLuxels, statDeepMicroseconds;
 }
 
 bool GpuIlluminateLightmap( const GpuLightmapJob& job ){
@@ -703,7 +725,14 @@ bool GpuIlluminateLightmap( const GpuLightmapJob& job ){
 		return false;
 	};
 
-	const size_t countersSize = 32 + size_t( job.numLights ) * 4; /* counters, then a resume diagonal per light */
+	/* the luxels to subsample to this many samples on the GPU, deeper by job.subsampleDeep (the deep luxels) */
+	const int gpuSamples = job.subsampleDeep != nullptr ? std::min( lightParams.lightSamples, GpuSamplesLimit() ) : lightParams.lightSamples;
+	if ( gpuSamples > 5 ) {
+		ReleaseSlot( slot );
+		return false;                           /* past MAX_SUBSAMPLE_DEPTH, with no CPU to go deeper */
+	}
+	const bool deepOnCpu = gpuSamples < lightParams.lightSamples;
+	const size_t countersSize = 64 + size_t( job.numLights ) * 4; /* counters (COUNTER_* in the shader), then a resume diagonal per light */
 	if ( !EnsureBuffer( slot->jobLuxels, numLuxels * sizeof( GpuLuxel ) )
 	  || !EnsureBuffer( slot->jobOuts, numLuxels * 16 )
 	  || !EnsureBuffer( slot->jobClusters, std::max( job.numLightClusters, 1 ) * sizeof( int ) )
@@ -719,7 +748,7 @@ bool GpuIlluminateLightmap( const GpuLightmapJob& job ){
 	   workgroups of a dispatch (the walk: a workgroup per light) */
 	std::vector<GpuJobLight> lights( job.lights, job.lights + job.numLights );
 	bool first = true;
-	uint32_t counters[ 8 ] = {};
+	uint32_t counters[ 16 ] = {};
 	for ( size_t begin = 0; begin < lights.size(); )
 	{
 		size_t end = begin;
@@ -764,7 +793,8 @@ bool GpuIlluminateLightmap( const GpuLightmapJob& job ){
 		  || !EnsureBuffer( slot->jobLights, numJobLights * sizeof( GpuJobLight ) )
 		  || !EnsureBuffer( slot->jobTmp, std::max<size_t>( totalTmp, 1 ) * 16 )
 		  || !EnsureBuffer( slot->jobSub, std::max<size_t>( totalTmp, 1 ) * 16 )
-		  || !EnsureBuffer( slot->jobFlags, std::max<size_t>( totalTmp, 1 ) * 4 ) ) {
+		  || !EnsureBuffer( slot->jobFlags, std::max<size_t>( totalTmp, 1 ) * 4 )
+		  || !EnsureBuffer( slot->jobDeep, std::max<size_t>( totalTmp, 1 ) * 8 ) ) {
 			return failed();
 		}
 
@@ -800,8 +830,11 @@ bool GpuIlluminateLightmap( const GpuLightmapJob& job ){
 		params.totalTmp = int32_t( totalTmp );
 		params.rayFlags = int32_t( lightParams.rayFlags );
 		params.linearScale = lightParams.linearScale;
-		params.inlineBudget = inlineBudget;
+		/* a luxel subsampled inline could be deep: they all wait for a round */
+		params.inlineBudget = deepOnCpu ? 0 : inlineBudget;
 		params.walkBudget = walkBudget;
+		params.gpuSamples = gpuSamples;
+		params.deep = slot->jobDeep.address;
 
 		Constants constants = sceneConstants;
 		constants.surfaces = slot->jobSurfaces.address;
@@ -825,6 +858,50 @@ bool GpuIlluminateLightmap( const GpuLightmapJob& job ){
 			e.dispatch( KERNEL_LIGHT_ACCUMULATE, constants, numLuxels );
 		};
 		const bool supersample = lightParams.lightSamples > 1;
+
+		/* the deep luxels the last batch found, subsampled on the CPU for the next round (FLAG_DEEP_DONE) */
+		uint32_t deepDone = 0;
+		const auto subsampleDeep = [&](){
+			const uint32_t deepCount = counters[ 8 ];
+			if ( deepCount <= deepDone ) {
+				return;
+			}
+			const auto deepStart = std::chrono::steady_clock::now();
+			const uint32_t *entries = static_cast<const uint32_t*>( slot->jobDeep.mapped );
+			uint32_t *flags = static_cast<uint32_t*>( slot->jobFlags.mapped );
+			const float *tmp = static_cast<const float*>( slot->jobTmp.mapped );
+			float *sub = static_cast<float*>( slot->jobSub.mapped );
+			std::vector<GpuDeepLuxel> deep( deepCount - deepDone );
+			for ( size_t k = 0; k < deep.size(); ++k )
+			{
+				const uint32_t index = entries[ 2 * ( deepDone + k ) ];
+				const size_t l = begin + entries[ 2 * ( deepDone + k ) + 1 ];
+				const GpuJobLight& jl = lights[ l ];
+				const int local = int( index ) - jl.tmpOffset;
+				GpuDeepLuxel& d = deep[ k ];
+				d.light = int( l );
+				d.x = jl.ax0 + local % jl.aw;
+				d.y = jl.ay0 + local / jl.aw;
+				/* TmpValue() */
+				if ( flags[ index ] & 64 ) {
+					std::copy_n( tmp + size_t( index ) * 4, 4, d.value );
+				}
+				else{
+					d.value[ 0 ] = d.value[ 1 ] = d.value[ 2 ] = 0;
+					d.value[ 3 ] = job.luxels[ size_t( d.y ) * job.sw + d.x ].cluster >= 0 ? 1 : 0;
+				}
+			}
+			job.subsampleDeep( job.subsampleContext, deep.data(), deep.size() );
+			for ( size_t k = 0; k < deep.size(); ++k )
+			{
+				const uint32_t index = entries[ 2 * ( deepDone + k ) ];
+				std::copy_n( deep[ k ].value, 4, sub + size_t( index ) * 4 );
+				flags[ index ] |= 256;                  /* FLAG_DEEP_DONE */
+			}
+			statDeepLuxels += deep.size();
+			statDeepMicroseconds += std::chrono::duration_cast<std::chrono::microseconds>( std::chrono::steady_clock::now() - deepStart ).count();
+			deepDone = deepCount;
+		};
 
 		/* luxels without light, the candidates and the rounds' state */
 		memset( slot->jobFlags.mapped, 0, std::max<size_t>( totalTmp, 1 ) * 4 );
@@ -866,6 +943,7 @@ bool GpuIlluminateLightmap( const GpuLightmapJob& job ){
 		}
 		/* paused lights: more rounds, only for the lightmaps needing them */
 		ReadBuffer( slot->jobCounters, counters, sizeof( counters ) );
+		subsampleDeep();
 		for ( int round = 1; supersample && counters[ 7 ] != 0 && counters[ 2 ] == 0 && round < subsampleRounds; ++round )
 		{
 			memset( counterBytes + 28, 0, 4 );
@@ -876,6 +954,7 @@ bool GpuIlluminateLightmap( const GpuLightmapJob& job ){
 				return failed();
 			}
 			ReadBuffer( slot->jobCounters, counters, sizeof( counters ) );
+			subsampleDeep();
 		}
 		first = false;
 		begin = end;
@@ -955,6 +1034,9 @@ void GpuShutdown(){
 	Sys_Printf( "%9lld lightmaps lit on the GPU (%.1f s summed over threads), %lld redone on the CPU (rays with too many surfaces %lld, too deep in the bsp %lld, lights with too many unpredicted subsamples %lld)\n",
 	            statLightmaps.load(), statLightMicroseconds.load() * 1e-6, statLightmapFallbacks.load(), statOverflowRays.load(), statSolidOverflowRays.load(), statUnpredictedStamps.load() );
 	Sys_Printf( "%9lld light walks paused for another subsampling round (%d rounds)\n", statPausedLights.load(), subsampleRounds );
+	if ( statDeepLuxels != 0 ) {
+		Sys_Printf( "%9lld luxels subsampled past %d samples on the CPU (%.1f s summed over threads)\n", statDeepLuxels.load(), GpuSamplesLimit(), statDeepMicroseconds.load() * 1e-6 );
+	}
 	if ( statLimitLightmaps != 0 ) {
 		Sys_Printf( "%9lld lightmaps lit on the CPU, beyond the GPU's dispatch limits\n", statLimitLightmaps.load() );
 	}

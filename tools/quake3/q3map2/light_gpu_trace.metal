@@ -89,7 +89,8 @@ struct Job
 	int inlineBudget;                           /* luxels a light's walk may subsample itself per round */
 	device uint *diagonals;                     /* per job light from its d.z: a bit per stamp diagonal with stamps to visit */
 	int walkBudget;                             /* stamp diagonals a light's walk may visit per round, so no dispatch runs long */
-	int pad;
+	int gpuSamples;                             /* luxels subsampled to more samples than this are subsampled on the CPU (deep) */
+	device uint2 *deep;                         /* tmp index, job light of the deep luxels (count: counters[ COUNTER_DEEP ]) */
 };
 
 /* the Vulkan shader's push constants */
@@ -997,6 +998,14 @@ constant uint FLAG_STAMP_CHANGED = 8u;
 constant uint FLAG_CANDIDATE = 16u;
 constant uint FLAG_ROW = 32u;
 constant uint FLAG_VALID = 64u;                    /* tmp holds the luxel; else it has no light (the initial pass state) */
+/* deep: the luxel's subsampling goes past gpuSamples, the CPU subsamples it between rounds (done: in sub) */
+constant uint FLAG_DEEP = 128u;
+constant uint FLAG_DEEP_DONE = 256u;
+/* counters: as in light_gpu_trace.comp, then the deep luxels; a light's resume diagonal from COUNTER_RESUME */
+constant int COUNTER_DEEP = 8;
+constant int COUNTER_RESUME = 16;
+/* a stamp waiting for a deep luxel counts this many unpredicted luxels: more than any inline budget */
+constant uint DEEP_WAIT = 1u << 16;
 
 /* ClusterVisible() */
 bool ClusterVisible( CTX, int a, int b ){
@@ -1570,8 +1579,14 @@ void SubsampleAverage( CTX, thread SubFrame& f ){
 	f.sampleCount += 1;
 }
 
-void SubsampleLuxel( CTX, Light light, int x, int y, float3 sampleOrigin, float bias, thread float4& lightLuxel ){
+/* a stamp that would subsample its luxels to more than gpuSamples */
+bool SubsampleDeeper( CTX, thread const SubFrame& f ){
+	return f.next == 0 && f.sampleCount + 1 >= float( pc.job->gpuSamples );
+}
+
+void SubsampleLuxel( CTX, Light light, int x, int y, float3 sampleOrigin, float bias, thread float4& lightLuxel, thread bool& deep ){
 	const float3 normal = GetLuxel( cx, x, y ).normal.xyz;
+	deep = false;
 	SubFrame stack[ MAX_SUBSAMPLE_DEPTH ];
 	int depth = 0;
 	stack[ 0 ].sampleValue = lightLuxel.xyz;
@@ -1579,6 +1594,10 @@ void SubsampleLuxel( CTX, Light light, int x, int y, float3 sampleOrigin, float 
 	stack[ 0 ].bias = bias;
 	stack[ 0 ].slot = 0;
 	if ( !SubsampleStamp( cx, stack[ 0 ], light, x, y, sampleOrigin, normal ) ) {
+		return;
+	}
+	if ( SubsampleDeeper( cx, stack[ 0 ] ) ) {
+		deep = true;
 		return;
 	}
 	for ( ;; )
@@ -1594,6 +1613,10 @@ void SubsampleLuxel( CTX, Light light, int x, int y, float3 sampleOrigin, float 
 			child.bias = stack[ depth ].bias * 0.5;
 			child.slot = b;
 			if ( SubsampleStamp( cx, child, light, x, y, stack[ depth ].origin[ b ], normal ) ) {
+				if ( SubsampleDeeper( cx, child ) ) {
+					deep = true;
+					return;
+				}
 				stack[ ++depth ] = child;
 			}
 			continue;
@@ -1714,8 +1737,14 @@ void LightSubsample( CTX ){
 	const int x = jl.a.z + local % jl.b.x;
 	const int y = jl.a.w + local / jl.b.x;
 	float4 lightLuxel = TmpValue( cx, index, x, y );
+	bool deep = false;
 	if ( ( pc.debugMode & DEBUG_NO_SUBSAMPLE ) == 0 ) {
-		SubsampleLuxel( cx, pc.job->lights[ jl.a.x ], x, y, GetLuxel( cx, x, y ).originCluster.xyz, 0.25 * float( pc.job->searchBoxSize ), lightLuxel );
+		SubsampleLuxel( cx, pc.job->lights[ jl.a.x ], x, y, GetLuxel( cx, x, y ).originCluster.xyz, 0.25 * float( pc.job->searchBoxSize ), lightLuxel, deep );
+	}
+	if ( deep ) {
+		atomicOr( pc.job->flags[ index ], FLAG_DEEP );
+		pc.job->deep[ atomicAdd( pc.job->counters[ COUNTER_DEEP ], 1u ) ] = candidate;
+		return;
 	}
 	pc.job->sub[ index ] = lightLuxel;
 }
@@ -1767,6 +1796,10 @@ uint StampUnpredicted( CTX, uint j, JobLight jl, int x, int y, bool append ){
 		}
 		const uint i = TmpIndex( cx, jl, sx, sy );
 		const uint flag = pc.job->flags[ i ];
+		if ( ( flag & FLAG_ALREADY_SUBSAMPLED ) == 0 && ( flag & ( FLAG_DEEP | FLAG_DEEP_DONE ) ) == FLAG_DEEP ) {
+			n += DEEP_WAIT;
+			continue;
+		}
 		if ( ( flag & ( FLAG_ALREADY_SUBSAMPLED | FLAG_CANDIDATE ) ) != 0 ) {
 			continue;
 		}
@@ -1835,7 +1868,12 @@ void LightStamp( CTX, JobLight jl, Light light, int x, int y ){
 					}
 				}
 				else if ( ( pc.debugMode & DEBUG_NO_SUBSAMPLE ) == 0 ) {
-					SubsampleLuxel( cx, light, sx, sy, GetLuxel( cx, sx, sy ).originCluster.xyz, 0.25 * float( pc.job->searchBoxSize ), lightLuxel );
+					bool deep;
+					SubsampleLuxel( cx, light, sx, sy, GetLuxel( cx, sx, sy ).originCluster.xyz, 0.25 * float( pc.job->searchBoxSize ), lightLuxel, deep );
+					if ( deep ) {
+						/* (the host doesn't subsample inline when the CPU takes deep luxels): the CPU does the lightmap */
+						atomicAdd( pc.job->counters[ 2 ], 1u );
+					}
 				}
 			}
 			pc.job->tmp[ i ] = lightLuxel;
@@ -1893,7 +1931,7 @@ void LightSupersample( CTX ){
 	if ( ( pc.debugMode & DEBUG_NO_SUPERSAMPLE ) != 0 ) {
 		return;
 	}
-	const uint resume = pc.job->counters[ 8 + j ];
+	const uint resume = pc.job->counters[ COUNTER_RESUME + j ];
 	if ( resume == RESUME_DONE ) {
 		return;
 	}
@@ -1915,7 +1953,7 @@ void LightSupersample( CTX ){
 		   driver to reset the GPU; the last round walks on */
 		if ( pc.count == 0 && walked >= pc.job->walkBudget ) {
 			if ( gl_LocalInvocationID.x == 0 ) {
-				pc.job->counters[ 8 + j ] = uint( k );
+				pc.job->counters[ COUNTER_RESUME + j ] = uint( k );
 				atomicAdd( pc.job->counters[ 6 ], 1u );
 				atomicAdd( pc.job->counters[ 7 ], 1u );
 			}
@@ -1952,7 +1990,7 @@ void LightSupersample( CTX ){
 				}
 			}
 			if ( gl_LocalInvocationID.x == 0 ) {
-				pc.job->counters[ 8 + j ] = uint( k );
+				pc.job->counters[ COUNTER_RESUME + j ] = uint( k );
 				atomicAdd( pc.job->counters[ 6 ], 1u );
 				atomicAdd( pc.job->counters[ 7 ], 1u );
 				if ( pc.count != 0 ) {
@@ -1974,7 +2012,7 @@ void LightSupersample( CTX ){
 				threadgroup_barrier( mem_flags::mem_threadgroup | mem_flags::mem_device );
 	}
 	if ( gl_LocalInvocationID.x == 0 ) {
-		pc.job->counters[ 8 + j ] = RESUME_DONE;
+		pc.job->counters[ COUNTER_RESUME + j ] = RESUME_DONE;
 	}
 }
 

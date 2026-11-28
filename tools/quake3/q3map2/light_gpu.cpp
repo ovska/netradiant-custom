@@ -1036,6 +1036,11 @@ size_t GpuMinGatherRays(){
 	return 0;
 }
 
+/* MAX_SUBSAMPLE_DEPTH in light_gpu_trace.comp; no deep luxels for the CPU */
+int GpuMaxLightSamples( bool ){
+	return 4;
+}
+
 void GpuTrace( const GpuRay *rays, GpuHit *hits, size_t count, const int *surfaces, size_t numSurfaces ){
 	if ( count == 0 ) {
 		return;
@@ -1664,6 +1669,9 @@ bool GpuFailed(){
 	return false;
 }
 size_t GpuMinGatherRays(){
+	return 0;
+}
+int GpuMaxLightSamples( bool ){
 	return 0;
 }
 void GpuTrace( const GpuRay *, GpuHit *, size_t, const int *, size_t ){
