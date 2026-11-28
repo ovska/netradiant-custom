@@ -2726,7 +2726,7 @@ int LightMain( Args& args ){
 #endif
 		}
 		while ( args.takeArg( "-gpu" ) ) {
-#ifdef Q3MAP2_VULKAN
+#ifdef Q3MAP2_GPU
 			lightGpu = true;
 			Sys_Printf( "Tracing rays on the GPU where possible\n" );
 #ifdef Q3MAP2_EMBREE
@@ -2734,7 +2734,7 @@ int LightMain( Args& args ){
 			lightEmbree = true;
 #endif
 #else
-			Sys_Warning( "-gpu: this q3map2 was built without Vulkan support, using the CPU ray tracer\n" );
+			Sys_Warning( "-gpu: this q3map2 was built without GPU support (Q3MAP2_VULKAN or Q3MAP2_METAL), using the CPU ray tracer\n" );
 #endif
 		}
 

@@ -1,6 +1,7 @@
 /* -------------------------------------------------------------------------------
 
-   -gpu: traces q3map2 -light rays on a Vulkan GPU with ray queries (build with Q3MAP2_VULKAN=yes)
+   -gpu: traces q3map2 -light rays on a GPU: Vulkan ray queries (build with Q3MAP2_VULKAN=yes, light_gpu.cpp)
+   or Metal ray tracing on macOS (build with Q3MAP2_METAL=yes, light_gpu_metal.mm)
 
    the GPU gets the same triangles and tests as the -embree path (see light_trace.cpp), and rays
    are traced in batches: a caller collects many rays, traces them at once and reads the results.
@@ -10,8 +11,13 @@
 
 #pragma once
 
+#if defined( Q3MAP2_VULKAN ) || defined( Q3MAP2_METAL )
+#define Q3MAP2_GPU
+#endif
+
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 /* a ray: the inputs of TraceLine() after SetupTrace() */
@@ -249,6 +255,8 @@ struct GpuGatherParams
 };
 
 void GpuGather( const GpuGatherParams& params, const GpuGatherSample *samples, size_t count, GpuGatherOut *outs ); /* thread safe */
+/* lightmaps with fewer gather rays (luxels times vectors) are gathered on the CPU, where they are faster */
+size_t GpuMinGatherRays();
 
 /* about how many rays callers put in a batch */
 constexpr int GPU_BATCH_RAYS = 1 << 18;
@@ -270,6 +278,8 @@ public:
 	/* TraceLine() of the next ray added: trace has the inputs of the added one but may differ in
 	   origin / end, which are restored from the ray */
 	void apply( trace_t *trace );
+	/* apply() if trace is the next ray added (same origin and end), else false */
+	bool applyIfNext( trace_t *trace );
 	size_t size() const {
 		return m_rays.size();
 	}
@@ -278,3 +288,14 @@ public:
 
 bool GpuTraceEnabled();                    /* -gpu and a GPU was set up */
 void GpuShutdownTrace();
+
+/* runs code twice on this thread: first recording its TraceLine() rays (traced as unoccluded), then,
+   with the rays traced on the GPU at once, again with their results. the code must make the same
+   TraceLine() calls both times; from the first that differs on, the rays are traced on the CPU.
+   small batches (fewer than minRays) are traced on the CPU instead, where they are faster */
+void GpuTraceTwice( void ( *code )( void *context ), void *context, size_t minRays );
+template<typename Code>
+void GpuTraceTwice( Code&& code, size_t minRays ){
+	using Function = std::remove_reference_t<Code>;
+	GpuTraceTwice( []( void *context ){ ( *static_cast<Function*>( context ) )(); }, const_cast<void*>( static_cast<const void*>( &code ) ), minRays );
+}

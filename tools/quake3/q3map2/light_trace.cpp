@@ -1078,7 +1078,7 @@ static void PopulateTraceNodes(){
 #ifdef Q3MAP2_EMBREE
 static void SetupEmbree();
 #endif
-#ifdef Q3MAP2_VULKAN
+#ifdef Q3MAP2_GPU
 namespace
 {
 void SetupGpu();
@@ -1134,7 +1134,7 @@ void SetupTraceNodes(){
 		SetupEmbree();
 	}
 #endif
-#ifdef Q3MAP2_VULKAN
+#ifdef Q3MAP2_GPU
 	if ( lightGpu ) {
 		SetupGpu();
 	}
@@ -1574,7 +1574,16 @@ void DebugCounterStop( unsigned long long start ){
 	++debugCounterCalls;
 }
 
+#ifdef Q3MAP2_GPU
+static bool GpuTraceHook( trace_t *trace );
+#endif
+
 void TraceLine( trace_t *trace ){
+#ifdef Q3MAP2_GPU
+	if ( GpuTraceHook( trace ) ) {
+		return;
+	}
+#endif
 	static const bool counted = DebugCounterEnabled( "trace" );
 	if ( counted ) {
 		const unsigned long long start = DebugCounterStart();
@@ -2319,7 +2328,7 @@ static void EmbreeCheck( const trace_t& reference, const trace_t& trace ){
 
 
 
-#ifdef Q3MAP2_VULKAN
+#ifdef Q3MAP2_GPU
 /* -------------------------------------------------------------------------------
 
    -gpu: the trace triangles and nodes for the GPU (light_gpu.cpp), and rays traced in batches.
@@ -2598,6 +2607,81 @@ void GpuTraceBatch::apply( trace_t *trace ){
 	}
 }
 
+bool GpuTraceBatch::applyIfNext( trace_t *trace ){
+	if ( m_next >= m_rays.size() ) {
+		return false;
+	}
+	const GpuRay& ray = m_rays[ m_next ];
+	for ( int j = 0; j < 3; ++j )
+	{
+		if ( ray.origin[ j ] != trace->origin[ j ] || ray.end[ j ] != trace->end[ j ] ) {
+			return false;
+		}
+	}
+	apply( trace );
+	return true;
+}
+
+namespace
+{
+/* GpuTraceTwice(): this thread's TraceLine() calls go to a batch (record), come from it (replay) or are traced */
+enum class GpuTraceMode { trace, record, replay };
+thread_local GpuTraceMode gpuTraceMode = GpuTraceMode::trace;
+thread_local GpuTraceBatch *gpuTraceBatch = nullptr;
+std::atomic<long long> gpuTwiceRays, gpuTwiceCpuRays, gpuTwiceDesyncs, gpuTwiceSmall;
+}
+
+/* true: TraceLine() was done */
+static bool GpuTraceHook( trace_t *trace ){
+	if ( gpuTraceMode == GpuTraceMode::trace ) {
+		return false;
+	}
+	if ( gpuTraceMode == GpuTraceMode::record ) {
+		gpuTraceBatch->add( *trace );
+		/* unoccluded */
+		trace->passSolid = false;
+		trace->opaque = false;
+		trace->compileFlags = 0;
+		memset( trace->skyIndices, 0, sizeof( trace->skyIndices ) );
+		trace->numTestNodes = 0;
+		return true;
+	}
+	/* (a ray the GPU couldn't trace is traced by apply()'s TraceLine(), not replayed) */
+	gpuTraceMode = GpuTraceMode::trace;
+	if ( gpuTraceBatch->applyIfNext( trace ) ) {
+		gpuTraceMode = GpuTraceMode::replay;
+		return true;
+	}
+	/* the code took another path than when recording: the rest is traced here */
+	++gpuTwiceDesyncs;
+	return false;
+}
+
+void GpuTraceTwice( void ( *code )( void *context ), void *context, size_t minRays ){
+	if ( !GpuTraceEnabled() || gpuTraceMode != GpuTraceMode::trace ) {
+		code( context );
+		return;
+	}
+	GpuTraceBatch batch;
+	gpuTraceBatch = &batch;
+	gpuTraceMode = GpuTraceMode::record;
+	code( context );
+	if ( batch.size() < minRays ) {
+		++gpuTwiceSmall;
+		gpuTwiceCpuRays += batch.size();
+		gpuTraceMode = GpuTraceMode::trace;
+		gpuTraceBatch = nullptr;
+		code( context );
+		return;
+	}
+	batch.run();
+	gpuTwiceRays += batch.size();
+	gpuTraceMode = GpuTraceMode::replay;
+	code( context );
+	gpuTraceMode = GpuTraceMode::trace;
+	gpuTraceBatch = nullptr;
+}
+
 void GpuTraceBatch::clear(){
 	m_rays.clear();
 	m_hits.clear();
@@ -2611,6 +2695,8 @@ void GpuTraceBatch::clear(){
 void GpuShutdownTrace(){
 	if ( gpuReady ) {
 		Sys_Printf( "%9lld GPU rays traced on the CPU (too complex for the shader)\n", gpuOverflowRays.load() );
+		Sys_Printf( "%9lld vertex rays traced on the GPU, %lld in %lld small batches on the CPU, %lld replays left for the CPU\n",
+		            gpuTwiceRays.load(), gpuTwiceCpuRays.load(), gpuTwiceSmall.load(), gpuTwiceDesyncs.load() );
 		GpuShutdown();
 		gpuReady = false;
 	}
@@ -2628,9 +2714,15 @@ void GpuTraceBatch::run(){
 void GpuTraceBatch::apply( trace_t *trace ){
 	TraceLine( trace );
 }
+bool GpuTraceBatch::applyIfNext( trace_t * ){
+	return false;
+}
 void GpuTraceBatch::clear(){
 }
 void GpuShutdownTrace(){
+}
+void GpuTraceTwice( void ( *code )( void *context ), void *context, size_t ){
+	code( context );
 }
 #endif
 

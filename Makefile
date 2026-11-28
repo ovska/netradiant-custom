@@ -109,6 +109,13 @@ GLSLANG            ?= glslangValidator
 ifeq ($(Q3MAP2_VULKAN),yes)
 CPPFLAGS_VULKAN    ?= -DQ3MAP2_VULKAN
 endif
+# optional Metal ray tracing GPU tracer for q3map2 -light -gpu on macOS (Apple silicon); the shader
+# (light_gpu_trace.metal) is embedded as source and compiled at run time, so no Xcode is needed
+Q3MAP2_METAL       ?= no
+ifeq ($(Q3MAP2_METAL),yes)
+CPPFLAGS_METAL     ?= -DQ3MAP2_METAL
+LIBS_METAL         ?= -framework Metal -framework Foundation
+endif
 CPPFLAGS_GL        ?=
 LIBS_GL            ?= -lGL # -lopengl32 on Win32
 CPPFLAGS_DL        ?=
@@ -543,6 +550,9 @@ endif
 %.o: %.cpp $(if $(findstring yes,$(DEPEND_ON_MAKEFILE)),$(wildcard Makefile*),) | dependencies-check
 	$(CXX) $< $(CFLAGS) $(CXXFLAGS) $(CFLAGS_COMMON) $(CXXFLAGS_COMMON) $(CPPFLAGS_EXTRA) $(CPPFLAGS_COMMON) $(CPPFLAGS) $(TARGET_ARCH) -c -o $@
 
+%.o: %.mm $(if $(findstring yes,$(DEPEND_ON_MAKEFILE)),$(wildcard Makefile*),) | dependencies-check
+	$(CXX) -x objective-c++ -fobjc-arc $< $(CFLAGS) $(CXXFLAGS) $(CFLAGS_COMMON) $(CXXFLAGS_COMMON) $(CPPFLAGS_EXTRA) $(CPPFLAGS_COMMON) $(CPPFLAGS) $(TARGET_ARCH) -c -o $@
+
 %.o: %.c $(if $(findstring yes,$(DEPEND_ON_MAKEFILE)),$(wildcard Makefile*),) | dependencies-check
 	$(CC) $< $(CFLAGS) $(CFLAGS_COMMON) $(CPPFLAGS_EXTRA) $(CPPFLAGS_COMMON) $(CPPFLAGS) $(TARGET_ARCH) -c -o $@
 
@@ -558,8 +568,8 @@ ifeq ($(ASSIMP_INTERNAL),yes)
 $(INSTALLDIR)/q3map2.$(EXE): LDFLAGS_EXTRA += -Wl,-rpath '-Wl,$$ORIGIN'
 endif
 endif
-$(INSTALLDIR)/q3map2.$(EXE): LIBS_EXTRA := $(LIBS_XML) $(LIBS_GLIB) $(LIBS_PNG) $(LIBS_JPEG) $(LIBS_ZLIB) $(LIBS_ASSIMP) $(LIBS_EMBREE)
-$(INSTALLDIR)/q3map2.$(EXE): CPPFLAGS_EXTRA := $(CPPFLAGS_XML) $(CPPFLAGS_GLIB) $(CPPFLAGS_PNG) $(CPPFLAGS_JPEG) -Itools/quake3/common -Ilibs -Iinclude $(CPPFLAGS_ASSIMP) $(CPPFLAGS_EMBREE) $(CPPFLAGS_VULKAN)
+$(INSTALLDIR)/q3map2.$(EXE): LIBS_EXTRA := $(LIBS_XML) $(LIBS_GLIB) $(LIBS_PNG) $(LIBS_JPEG) $(LIBS_ZLIB) $(LIBS_ASSIMP) $(LIBS_EMBREE) $(LIBS_METAL)
+$(INSTALLDIR)/q3map2.$(EXE): CPPFLAGS_EXTRA := $(CPPFLAGS_XML) $(CPPFLAGS_GLIB) $(CPPFLAGS_PNG) $(CPPFLAGS_JPEG) -Itools/quake3/common -Ilibs -Iinclude $(CPPFLAGS_ASSIMP) $(CPPFLAGS_EMBREE) $(CPPFLAGS_VULKAN) $(CPPFLAGS_METAL)
 $(INSTALLDIR)/q3map2.$(EXE): \
 	tools/quake3/common/cmdlib.o \
 	tools/quake3/common/qimagelib.o \
@@ -594,6 +604,7 @@ $(INSTALLDIR)/q3map2.$(EXE): \
 	tools/quake3/q3map2/leakfile.o \
 	tools/quake3/q3map2/light_bounce.o \
 	tools/quake3/q3map2/light_gpu.o \
+	$(if $(findstring yes,$(Q3MAP2_METAL)),tools/quake3/q3map2/light_gpu_metal.o,) \
 	tools/quake3/q3map2/lightmaps_ydnar.o \
 	tools/quake3/q3map2/light.o \
 	tools/quake3/q3map2/light_trace.o \
@@ -633,6 +644,12 @@ ifeq ($(Q3MAP2_VULKAN),yes)
 tools/quake3/q3map2/light_gpu.o: tools/quake3/q3map2/light_gpu_trace.spv.h
 tools/quake3/q3map2/light_gpu_trace.spv.h: tools/quake3/q3map2/light_gpu_trace.comp
 	$(GLSLANG) -V --target-env vulkan1.2 --vn light_gpu_trace_spv -o $@ $<
+endif
+ifeq ($(Q3MAP2_METAL),yes)
+# the -gpu Metal shader, embedded in q3map2 as source (compiled at run time)
+tools/quake3/q3map2/light_gpu_metal.o: tools/quake3/q3map2/light_gpu_trace.metal.h
+tools/quake3/q3map2/light_gpu_trace.metal.h: tools/quake3/q3map2/light_gpu_trace.metal
+	cd $(dir $<) && xxd -i $(notdir $<) > $(notdir $@)
 endif
 
 libmathlib.$(A): CPPFLAGS_EXTRA := -Ilibs

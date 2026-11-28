@@ -1032,6 +1032,10 @@ bool GpuFailed(){
 	return gpuFailed;
 }
 
+size_t GpuMinGatherRays(){
+	return 0;
+}
+
 void GpuTrace( const GpuRay *rays, GpuHit *hits, size_t count, const int *surfaces, size_t numSurfaces ){
 	if ( count == 0 ) {
 		return;
@@ -1650,14 +1654,17 @@ void GpuShutdown(){
 	instance = VK_NULL_HANDLE;
 }
 
-#else
+#elif !defined( Q3MAP2_METAL )
 
-/* built without Vulkan: -gpu is never enabled */
+/* built without a GPU backend: -gpu is never enabled */
 bool GpuSetup( const GpuScene& ){
 	return false;
 }
 bool GpuFailed(){
 	return false;
+}
+size_t GpuMinGatherRays(){
+	return 0;
 }
 void GpuTrace( const GpuRay *, GpuHit *, size_t, const int *, size_t ){
 }

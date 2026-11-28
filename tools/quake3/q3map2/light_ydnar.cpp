@@ -1777,7 +1777,7 @@ void DirtyRawLightmap( int rawLightmapNum ){
 
 	/* gather dirt; every luxel is independent, so with -splitwork blocks of rows run in parallel;
 	   with -gpu a block's rays are traced at once */
-	const bool gpu = GpuTraceEnabled() && dirty;
+	const bool gpu = GpuTraceEnabled() && dirty && size_t( lm.sw ) * lm.sh * numDirtVectors >= GpuMinGatherRays();
 	const int rowsPerBlock = gpu ? std::max( 1, GPU_BATCH_RAYS / std::max( lm.sw * ( numDirtVectors + 1 ), 1 ) )
 	                       : threadsHelpWithJobs ? std::max( 1, 2048 / std::max( lm.sw, 1 ) ) : lm.sh;
 	ParallelFor( ( lm.sh + rowsPerBlock - 1 ) / rowsPerBlock, [&]( int block ){
@@ -3755,6 +3755,10 @@ void IlluminateRawLightmap( int rawLightmapNum ){
 
 #define VERTEX_NUDGE    4.0f
 
+/* -gpu: surfaces with at least this many vertexes times lights get their vertex rays traced on the GPU
+   (env Q3MAP2_DEBUG_GPU_VERTEXRAYS); the bounces' vertexes are lit on the CPU, their time isn't in the rays */
+static const size_t gpuVertexMinRays = getenv( "Q3MAP2_DEBUG_GPU_VERTEXRAYS" ) != nullptr ? atoll( getenv( "Q3MAP2_DEBUG_GPU_VERTEXRAYS" ) ) : 4096;
+
 void IlluminateVertexes( int num ){
 	int i, x, y, z, x1, y1, z1, sx, sy;
 	float samples, dirt;
@@ -3794,7 +3798,13 @@ void IlluminateVertexes( int num ){
 		Array4<Vector3> colors;
 		Array4<Vector3> avgColors = makeArray4( Vector3( 0 ) );
 
-		/* walk the surface verts */
+		/* walk the surface verts; with -gpu twice, their rays traced on the GPU in between (GpuTraceTwice()):
+		   the nudged origins of the dark vertexes, which the first walk doesn't see, are traced on the CPU */
+		int illuminated = 0;
+		const auto walkVerts = [&](){
+		numAvg = 0;
+		avgColors = makeArray4( Vector3( 0 ) );
+		illuminated = 0;
 		for ( i = 0; i < ds.numVerts; ++i )
 		{
 			/* get vertex luxel */
@@ -3952,8 +3962,16 @@ void IlluminateVertexes( int num ){
 			}
 
 			/* another happy customer */
-			numVertsIlluminated++;
+			++illuminated;
 		}
+		};
+		if ( !bouncing && size_t( ds.numVerts ) * std::max( trace.numLights, 1 ) * ( dirty ? 2 : 1 ) >= gpuVertexMinRays ) {
+			GpuTraceTwice( walkVerts, gpuVertexMinRays / 4 );
+		}
+		else{
+			walkVerts();
+		}
+		numVertsIlluminated += illuminated;
 
 		/* set average color */
 		if ( numAvg > 0 ) {
@@ -4670,7 +4688,7 @@ static void FloodLightRawLightmapPass( rawLightmap_t *lm, Vector3& lmFloodLightR
 
 	/* gather floodlight; every luxel is independent, so with -splitwork blocks of rows run in parallel;
 	   with -gpu a block's rays are traced at once */
-	const bool gpu = GpuTraceEnabled() && !lmFloodLightLowQuality && numFloodVectors > 0;
+	const bool gpu = GpuTraceEnabled() && !lmFloodLightLowQuality && numFloodVectors > 0 && size_t( lm->sw ) * lm->sh * numFloodVectors >= GpuMinGatherRays();
 	const int rowsPerBlock = gpu ? std::max( 1, GPU_BATCH_RAYS / std::max( lm->sw * numFloodVectors, 1 ) )
 	                       : threadsHelpWithJobs ? std::max( 1, 2048 / std::max( lm->sw, 1 ) ) : lm->sh;
 	ParallelFor( ( lm->sh + rowsPerBlock - 1 ) / rowsPerBlock, [&]( int block ){
