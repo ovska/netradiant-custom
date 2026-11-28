@@ -9,8 +9,17 @@
    - a vertical ray is traced down at every sample point along each curtain line;
    - the ray must first meet a sky brush (so the point is open to the sky), and the snow then
      ends on the first solid brush or patch below it (the ground or a roof);
-   - where the open/closed state or the ground height changes, the curtain is cut short
-     (found by bisection) so it never reaches under roofs, overhangs or into cavities;
+   - samples are taken every step and refined by bisection where the column opens or closes and
+     where the ground isn't straight between two samples, so roof edges, steps and slope changes
+     are found to a 16th of a unit;
+   - the brush bottom follows the ground: it is the lowest convex outline under the sampled ground,
+     one bottom face per straight piece, so slopes and valleys are hugged exactly and the brush
+     stays convex; at a ridge the bottom cuts under the crest, by up to tolerance, and then the
+     curtain is split at the crest;
+   - the bottom never comes out of the bottom of the brushes it lands on: where it would, e.g. a
+     thin roof next to lower ground, the curtain is cut at the edge and continues in a new brush;
+     patches have no thickness, so the space under them is not checked;
+   - curtains end a margin away from roofs, walls and height jumps larger than tolerance;
    - each continuous stretch becomes one nodraw brush with a single snowfall face.
 
    Curtains are translucent, so they are detail brushes and do not affect vis. The part of a
@@ -22,9 +31,9 @@
      spacing     distance between parallel curtains                 (256)
      angles      curtain directions in degrees, e.g. "0 90 45"      ("0 90")
      step        distance between trace samples along a curtain     (64)
-     tolerance   max ground height difference inside one brush      (64)
+     tolerance   highest step crossed, and deepest the bottom may cut under a crest (64)
      thickness   brush thickness                                    (8)
-     margin      distance kept from a roof edge or a height jump    (8)
+     margin      distance kept from a roof edge or a higher step    (8)
      minlength   shortest curtain worth making                      (32)
      minheight   shortest snow column worth making                  (64)
      skyless     1: don't require a sky brush above, snow starts at the region top
@@ -68,12 +77,14 @@ struct Item
 {
 	float lo, hi;
 	bool sky;
+	bool surface; // a patch triangle: no thickness, nothing known about what is under it
 };
 
 struct Column
 {
 	bool open;
 	float top, bottom;
+	float solidLo; // a brush may reach down to here and still be inside the solid it lands on
 };
 
 struct Triangle
@@ -199,6 +210,7 @@ Column Trace( TraceWorld& world, const SnowRegion& r, double x, double y ){
 			Item item;
 			if ( BrushSpan( *world.brushes[index].brush, x, y, item.lo, item.hi ) ) {
 				item.sky = world.brushes[index].sky;
+				item.surface = false;
 				items.push_back( item );
 			}
 		}
@@ -208,13 +220,14 @@ Column Trace( TraceWorld& world, const SnowRegion& r, double x, double y ){
 			if ( TriangleHeight( world.triangles[index], x, y, item.lo ) ) {
 				item.hi = item.lo;
 				item.sky = false;
+				item.surface = true;
 				items.push_back( item );
 			}
 		}
 	}
 
 	const float zmin = r.bounds.mins[2], zmax = r.bounds.maxs[2];
-	Column column{ false, 0, 0 };
+	Column column{ false, 0, 0, 0 };
 
 	float skyLo = zmax;
 	if ( r.needSky ) {
@@ -250,6 +263,29 @@ Column Trace( TraceWorld& world, const SnowRegion& r, double x, double y ){
 	column.top = std::min( skyLo, zmax );
 	column.bottom = std::max( ground, zmin );
 	column.open = column.top - column.bottom >= r.minHeight;
+
+	/* the solid the snow lands on: the stack of brushes touching the ground point from below; landing on a patch
+	   puts no limit, as before, since a patch has no thickness and what is under it is unknown */
+	column.solidLo = -std::numeric_limits<float>::infinity();
+	bool onBrush = false;
+	float lo = ground;
+	for ( const Item& item : items )
+		if ( !item.sky && !item.surface && item.hi >= ground - 0.5f ) {
+			onBrush = true;
+			lo = std::min( lo, item.lo );
+		}
+	if ( onBrush ) {
+		for ( bool changed = true; changed; )
+		{
+			changed = false;
+			for ( const Item& item : items )
+				if ( !item.sky && !item.surface && item.lo < lo && item.hi >= lo - 0.5f ) {
+					lo = item.lo;
+					changed = true;
+				}
+		}
+		column.solidLo = lo;
+	}
 	return column;
 }
 
@@ -320,92 +356,178 @@ void MakeCurtains( TraceWorld& world, const SnowRegion& r, shaderInfo_t& snowSha
 
 			auto trace = [&]( double t ){ return Trace( world, r, nx * c + dx * t, ny * c + dy * t ); };
 
-			const int segments = std::max( 1, static_cast<int>( std::ceil( ( t1 - t0 ) / r.step ) ) );
-			std::vector<double> ts( segments + 1 );
-			std::vector<Column> cols( segments + 1 );
-			for ( int k = 0; k <= segments; ++k )
+			/* the ground profile along the line: a sample every step, refined by bisection where the column opens or
+			   closes and where the ground is not straight between two samples, down to a 16th of a unit; roof edges,
+			   steps and kinks are found exactly, straight slopes stay coarse */
+			struct Sample
 			{
-				ts[k] = t0 + ( t1 - t0 ) * k / segments;
-				cols[k] = trace( ts[k] );
+				double t;
+				Column col;
+			};
+			constexpr double minInterval = 1.0 / 16;
+			constexpr float straightEps = 1;
+			std::vector<Sample> pts;
+			auto refine = [&]( auto&& self, const Sample& a, const Sample& b ) -> void {
+				if ( b.t - a.t <= minInterval || ( !a.col.open && !b.col.open ) ) {
+					return;
+				}
+				const double mid = ( a.t + b.t ) * 0.5;
+				const Sample m{ mid, trace( mid ) };
+				bool split = a.col.open != b.col.open || m.col.open != a.col.open;
+				if ( !split && m.col.open ) {
+					split = std::fabs( m.col.bottom - ( a.col.bottom + b.col.bottom ) * 0.5f ) > straightEps;
+				}
+				if ( split ) {
+					self( self, a, m );
+					pts.push_back( m );
+					self( self, m, b );
+				}
+			};
+			{
+				const int segments = std::max( 1, static_cast<int>( std::ceil( ( t1 - t0 ) / r.step ) ) );
+				Sample prev{ t0, trace( t0 ) };
+				pts.push_back( prev );
+				for ( int k = 1; k <= segments; ++k )
+				{
+					const double t = t0 + ( t1 - t0 ) * k / segments;
+					const Sample next{ t, trace( t ) };
+					refine( refine, prev, next );
+					pts.push_back( next );
+					prev = next;
+				}
 			}
 
-			/* bisect between a sample that is fine and one that is not, for the last position
-			   next to the bad one where the column is still open and at the reference height */
-			auto lastGood = [&]( double good, double bad, const Column& ref ){
-				for ( int i = 0; i < 8; ++i )
+			/* a step: neighbours the bisection could not separate, at different heights */
+			auto isStep = [&]( size_t i ){ // between i - 1 and i
+				return pts[i].t - pts[i - 1].t <= minInterval * 1.01
+				    && std::fabs( pts[i].col.bottom - pts[i - 1].col.bottom ) > straightEps;
+			};
+
+			/* the brush bottom is the lower convex hull of the ground points (t, bottom): it lies on the ground where
+			   the ground is convex (slopes, valleys) and cuts under it at ridges, and its region above stays convex */
+			auto turn = [&]( size_t o, size_t a, size_t b ){
+				return ( pts[a].t - pts[o].t ) * ( pts[b].col.bottom - pts[o].col.bottom )
+				     - ( pts[a].col.bottom - pts[o].col.bottom ) * ( pts[b].t - pts[o].t );
+			};
+			auto hullAt = [&]( const std::vector<size_t>& hull, double t ){
+				size_t s = 1;
+				while ( s + 1 < hull.size() && pts[hull[s]].t < t ) {
+					++s;
+				}
+				const Sample& a = pts[hull[s - 1]];
+				const Sample& b = pts[hull[s]];
+				return a.col.bottom + ( b.col.bottom - a.col.bottom ) * ( t - a.t ) / ( b.t - a.t );
+			};
+			/* the bottom may sink into the ground by up to tolerance, and never out of the solid below */
+			auto valid = [&]( const std::vector<size_t>& hull, size_t from, size_t to ){
+				for ( size_t q = from; q <= to; ++q )
 				{
-					const double mid = ( good + bad ) * 0.5;
-					const Column m = trace( mid );
-					if ( m.open && std::fabs( m.bottom - ref.bottom ) <= r.tolerance ) {
-						good = mid;
-					}
-					else{
-						bad = mid;
+					const double h = hullAt( hull, pts[q].t );
+					if ( pts[q].col.bottom - h > r.tolerance || h < pts[q].col.solidLo - 0.01 ) {
+						return false;
 					}
 				}
-				return good;
+				return true;
 			};
 
 			const float jitterS = r.jitter? Random01( r.seed, lineIndex, static_cast<unsigned>( degrees * 16 ) ) * snowShader.shaderWidth : 0;
 			const float jitterT = r.jitter? Random01( r.seed + 1, lineIndex, static_cast<unsigned>( degrees * 16 ) ) * snowShader.shaderHeight : 0;
 
-			bool driftCarry = false;
-			double carry = 0;
-			for ( int k = 0; k <= segments; )
+			bool splitStart = false; // the brush starts where the previous one was split: no margin
+			for ( size_t i = 0; i < pts.size(); )
 			{
-				if ( !cols[k].open ) {
-					++k;
+				if ( !pts[i].col.open ) {
+					++i;
+					splitStart = false;
 					continue;
 				}
+				const size_t first = i;
+				const bool edgeStart = first > 0 && !splitStart;
+				splitStart = false;
 
-				double startT;
-				if ( k == 0 ) {
-					startT = t0;
-				}
-				else if ( driftCarry ) {
-					startT = carry;
-				}
-				else{
-					const double s = lastGood( ts[k], ts[k - 1], cols[k] ) + r.margin;
-					startT = std::min( s, ts[k] );
-				}
-				driftCarry = false;
-
-				int j = k;
-				float bmin = cols[k].bottom, bmax = bmin, top = cols[k].top;
-				bool drift = false;
-				while ( j < segments )
+				std::vector<size_t> hull{ first };
+				size_t last = first, next = pts.size();
+				bool edgeEnd = false;
+				for ( size_t j = first + 1; j < pts.size(); ++j )
 				{
-					const Column& next = cols[j + 1];
-					if ( !next.open || std::fabs( next.bottom - cols[j].bottom ) > r.tolerance ) {
+					/* closed column or a cliff: the brush ends, a margin away from it */
+					if ( !pts[j].col.open || ( isStep( j ) && std::fabs( pts[j].col.bottom - pts[j - 1].col.bottom ) > r.tolerance ) ) {
+						edgeEnd = true;
+						next = j;
 						break;
 					}
-					const float nmin = std::min( bmin, next.bottom ), nmax = std::max( bmax, next.bottom );
-					if ( nmax - nmin > r.tolerance ) {
-						drift = true;
+					std::vector<size_t> grown = hull;
+					while ( grown.size() >= 2 && turn( grown[grown.size() - 2], grown.back(), j ) <= 0 ) {
+						grown.pop_back();
+					}
+					grown.push_back( j );
+					if ( !valid( grown, grown[grown.size() - 2], j ) ) {
+						/* split: across a step between its two points (a thin roof edge), else at the crest, the point
+						   the bottom sinks deepest under, or at the last point; both brushes share a crest or last point */
+						size_t crest = last;
+						double deepest = straightEps;
+						for ( size_t q = first + 1; q < last; ++q )
+						{
+							const double depth = pts[q].col.bottom - hullAt( hull, pts[q].t );
+							if ( depth > deepest ) {
+								deepest = depth;
+								crest = q;
+							}
+						}
+						if ( isStep( j ) ) {
+							next = j;
+						}
+						else if ( last > first && isStep( last ) ) {
+							next = last--;
+						}
+						else{
+							next = last = crest;
+						}
+						splitStart = true;
 						break;
 					}
-					bmin = nmin;
-					bmax = nmax;
-					top = std::max( top, next.top );
-					++j;
+					hull = std::move( grown );
+					last = j;
 				}
+				i = next;
 
-				double endT;
-				if ( j == segments ) {
-					endT = t1;
-				}
-				else if ( drift ) {
-					endT = carry = ( ts[j] + ts[j + 1] ) * 0.5;
-					driftCarry = true;
-				}
-				else{
-					endT = std::max( lastGood( ts[j], ts[j + 1], cols[j] ) - r.margin, ts[j] );
-				}
-				k = j + 1;
-
-				if ( endT - startT < r.minLength ) {
+				const double startT = pts[first].t + ( edgeStart? r.margin : 0 );
+				const double endT = pts[last].t - ( edgeEnd? r.margin : 0 );
+				if ( endT - startT < std::max( r.minLength, 1.0f ) ) {
 					continue;
+				}
+
+				/* the final hull, with corners dropped while the bottom stays within straightEps of the ground */
+				hull.clear();
+				for ( size_t q = first; q <= last; ++q )
+				{
+					while ( hull.size() >= 2 && turn( hull[hull.size() - 2], hull.back(), q ) <= 0 ) {
+						hull.pop_back();
+					}
+					hull.push_back( q );
+				}
+				for ( size_t v = 1; v + 1 < hull.size(); )
+				{
+					const Sample& a = pts[hull[v - 1]];
+					const Sample& b = pts[hull[v + 1]];
+					double gap = 0;
+					for ( size_t q = hull[v - 1] + 1; q < hull[v + 1]; ++q )
+					{
+						const double chord = a.col.bottom + ( b.col.bottom - a.col.bottom ) * ( pts[q].t - a.t ) / ( b.t - a.t );
+						gap = std::max( gap, chord - pts[q].col.bottom );
+					}
+					if ( gap <= straightEps ) {
+						hull.erase( hull.begin() + v );
+					}
+					else{
+						++v;
+					}
+				}
+
+				float top = pts[first].col.top, zlo = std::numeric_limits<float>::infinity();
+				for ( size_t q = first; q <= last; ++q )
+				{
+					top = std::max( top, pts[q].col.top );
 				}
 
 				/* nodraw brush, one snowfall face on the +n side */
@@ -422,9 +544,21 @@ void MakeCurtains( TraceWorld& world, const SnowRegion& r, shaderInfo_t& snowSha
 				sides.push_back( MakeSide( -dx, -dy, 0, -startT, nodraw ) );
 				sides.push_back( MakeSide( dx, dy, 0, endT, nodraw ) );
 				sides.push_back( MakeSide( 0, 0, 1, top, nodraw ) );
-				sides.push_back( MakeSide( 0, 0, -1, -bmin, nodraw ) );
-				Sys_FPrintf( SYS_VRB, "snowfall %6.1f %6.1f -> %6.1f %6.1f  z %6.1f to %6.1f\n",
-				             nx * c + dx * startT, ny * c + dy * startT, nx * c + dx * endT, ny * c + dy * endT, bmin, top );
+				/* one bottom face per hull segment under the brush, facing down and out along the slope */
+				for ( size_t v = 0; v + 1 < hull.size(); ++v )
+				{
+					const Sample& a = pts[hull[v]];
+					const Sample& b = pts[hull[v + 1]];
+					if ( b.t <= startT + 1e-3 || a.t >= endT - 1e-3 ) {
+						continue;
+					}
+					const double dt = b.t - a.t, dz = b.col.bottom - a.col.bottom, len = std::sqrt( dt * dt + dz * dz );
+					sides.push_back( MakeSide( dx * dz / len, dy * dz / len, -dt / len, ( dz * a.t - dt * a.col.bottom ) / len, nodraw ) );
+					zlo = std::min( { zlo, a.col.bottom, b.col.bottom } );
+				}
+				Sys_FPrintf( SYS_VRB, "snowfall %6.1f %6.1f -> %6.1f %6.1f  z %6.1f to %6.1f, %zu bottom faces\n",
+				             nx * c + dx * startT, ny * c + dy * startT, nx * c + dx * endT, ny * c + dy * endT, zlo, top,
+				             sides.size() - 5 );
 				AddGeneratedBrush( entities[0], sides, brushNum++ );
 				++stats.brushes;
 			}
