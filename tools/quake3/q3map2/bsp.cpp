@@ -311,6 +311,9 @@ static void ProcessWorldModel( entity_t& e ){
 		/* rebuild a better bsp tree using only the sides that are visible from the inside */
 		FillOutside( tree.headnode );
 
+		/* q3map_mergeDecal faces skip face culling and tree clipping */
+		CollectMergeDecals( e );
+
 		/* chop the sides to the convex hull of their visible fragments, giving us the smallest polygons */
 		ClipSidesIntoTree( e, tree );
 
@@ -350,6 +353,9 @@ static void ProcessWorldModel( entity_t& e ){
 
 	/* generate bsp brushes from map brushes */
 	EmitBrushes( e );
+
+	/* bake q3map_mergeDecal faces into the faces they lie on */
+	MergeEntityDecals( e, tree );
 
 	/* add references to the detail brushes */
 	FilterDetailBrushesIntoTree( e, tree );
@@ -461,6 +467,9 @@ static void ProcessSubModel( entity_t& e ){
 	tree.headnode = AllocNode();
 	tree.headnode->planenum = PLANENUM_LEAF;
 
+	/* q3map_mergeDecal faces skip face culling and tree clipping */
+	CollectMergeDecals( e );
+
 	/* add the sides to the tree */
 	ClipSidesIntoTree( e, tree );
 
@@ -472,6 +481,9 @@ static void ProcessSubModel( entity_t& e ){
 
 	/* generate bsp brushes from map brushes */
 	EmitBrushes( e );
+
+	/* bake q3map_mergeDecal faces into the faces they lie on */
+	MergeEntityDecals( e, tree );
 
 	/* just put all the brushes in headnode */
 	tree.headnode->brushlist = e.brushes;
@@ -699,6 +711,10 @@ int BSPMain( Args& args ){
 			Sys_Printf( "T-junction fixing disabled\n" );
 			notjunc = true;
 		}
+		while ( args.takeArg( "-mergedecalstrict" ) ) {
+			Sys_Printf( "q3map_mergeDecal faces that do not fully merge are errors\n" );
+			mergeDecalStrict = true;
+		}
 		while ( args.takeArg( "-fakemap" ) ) {
 			Sys_Printf( "Generating fakemap.map\n" );
 			fakemap = true;
@@ -901,6 +917,9 @@ int BSPMain( Args& args ){
 		return 0;
 	}
 
+	/* start a new map shader script for the q3map_mergeDecal shaders (-light keeps them) */
+	BeginMapShaderFile( StringStream( source, ".bsp" ), false );
+
 	/* load shaders */
 	LoadShaderInfo();
 
@@ -932,6 +951,9 @@ int BSPMain( Args& args ){
 
 	/* finish and write bsp */
 	EndBSPFile( true );
+
+	/* write the shaders q3map_mergeDecal generated */
+	WriteMapShaderFile();
 
 	/* remove temp map source file if appropriate */
 	if ( !strEmpty( tempSource ) ) {

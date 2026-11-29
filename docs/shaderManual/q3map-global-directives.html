@@ -342,6 +342,23 @@ textures/eerie/ironcrosslt2_10000
 <p>Used on surface lights (see <a href="q3map-global-directives.html#q3map_surfaceLight">q3map_surfaceLight</a>). Controls maximum size, above which surface light source is split for uniform lighting. It defaults to 999 game units, but can be made larger or smaller as needed (for light surfaces at the bottom of cracks, for example). This can be a dominant factor in processing time for Q3Map2 lighting. Can have an increasingly "darker" effect when used with -fast. Compensate by raising the surface light value. For sky shaders, use <a href="q3map-global-directives.html#q3map_skylight">q3map_skylight</a> instead (see Appendix: <a href="light-emitting-shaders.html">Light Emitting Shaders</a>).</p>
 <p>Surface lights are also used for -bounce lighting with default starting subdivision value of 256. q3map_lightSubdivide controls this value too.</p>
 
+<h2 id="q3map_mergeDecal">q3map_mergeDecal</h2>
+<p>Bakes a decal brush face into the brush faces it lies on, instead of drawing it as a separate polygonOffset surface. Make a thin brush with five nodraw faces and one face with the decal shader, and put that face exactly on the plane of the wall or floor (same plane and facing; the brush sits inside the wall). Align both textures with the normal Radiant tools. Q3Map2 (BSP stage) cuts every visible brush face of the same BSP model that the decal overlaps along the decal's outline: the uncovered pieces keep their shader, and the covered pieces get a generated shader in <code>scripts/q3map2_&lt;mapname&gt;.shader</code> that draws the receiving face's texture, blends the decal over it with its authored alignment (<code>tcMod transform</code>), then applies the receiving face's lightmap, so the decal is lit and needs no polygonOffset. A decal may cross several adjacent coplanar faces with different texture alignment. Identical generated shaders are shared, and -light keeps them when it rewrites the map shader file. Brushes, and so collision and contents, are not changed.</p>
+<p>Supported: the decal shader has exactly one stage, an image with <code>blendFunc blend</code>; the receiving shader is opaque with one base texture and a standard <code>$lightmap</code> stage (or has no script). Light styles on the covered pieces are not drawn. Parts of a decal that can not merge (no face under them, an unsupported shader, another merged decal under them) are drawn the old way and reported in a warning; the BSP switch -mergedecalstrict makes that an error.</p>
+<pre>textures/decals/arrow
+{
+	qer_editorImage textures/decals/arrow.tga
+	surfaceparm nonsolid
+	surfaceparm trans
+	surfaceparm nomarks
+	polygonOffset
+	q3map_mergeDecal
+	{
+		map textures/decals/arrow.tga
+		blendFunc blend
+	}
+}</pre>
+
 <h2 id="q3map_noClip">q3map_noClip</h2>
 <p>You might have noticed that terrain has been made to not clip or t-junction anymore. It was causing too many issues, so a new parameter was added: q3map_noClip. Normally, Q3Map2 clips all faces to the BSP, and then takes the minimum polygon that encompasses all visible fragments. q3map_noClip forces Q3Map2 to uses the original brush faces (This is implicit for <a href="general-directives.html#deformVertexesAutosprite">autosprite(2)</a> surfaces). Therefore, if you map tidy, you could theoretically use q3map_noClip on all your shaders. q3map_noClip and <a href="q3map-global-directives.html#q3map_noTJunc">q3map_noTJunc</a>, when used in combination, will preserve mesh geometry exactly as you make it.</p>
 

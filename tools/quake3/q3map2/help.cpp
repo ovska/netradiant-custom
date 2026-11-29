@@ -106,6 +106,7 @@ static void HelpBsp()
 		{ "-keepmodels", "Keep misc_model entities in the BSP file after compile" },
 		{ "-leaktest", "Abort if a leak was found" },
 		{ "-maxarea", "Use Max Area face surface generation" },
+		{ "-mergedecalstrict", "Stop with an error when a q3map_mergeDecal face does not fully merge into the faces under it" },
 		{ "-meta", "Combine adjacent triangles of the same texture to surfaces (ALWAYS USE THIS)" },
 		{ "-metaadequatescore <N>", "Adequate score for adding triangles to meta surfaces" },
 		{ "-metagoodscore <N>", "Good score for adding triangles to meta surfaces" },

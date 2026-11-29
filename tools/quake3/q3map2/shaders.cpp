@@ -31,6 +31,7 @@
 /* dependencies */
 #include "q3map2.h"
 #include "shaders.h"
+#include <string>
 
 
 static bool g_warnImage = true;
@@ -255,14 +256,110 @@ bool ApplySurfaceParm( const char *name, int *contentFlags, int *surfaceFlags, i
 
 
 /*
-   BeginMapShaderFile() - ydnar
-   erases and starts a new map shader script
+   KeepMergedDecalShaders()
+   copies the shaders that q3map_mergeDecal generated in the bsp stage (marked by q3map_mergedDecalShader)
+   out of the map shader script before it is erased; LoadShaderInfo() parses them back as custom shaders
  */
 
-void BeginMapShaderFile( const char *mapFile ){
+static std::string g_keptMapShaderText;
+
+static void KeepMergedDecalShaders( const char *path ){
+	g_keptMapShaderText.clear();
+
+	FILE *file = fopen( path, "rb" );
+	if ( file == nullptr ) {
+		return;
+	}
+	std::string text;
+	char buffer[ 4096 ];
+	for ( size_t n; ( n = fread( buffer, 1, sizeof( buffer ), file ) ) > 0; )
+		text.append( buffer, n );
+	fclose( file );
+
+	/* skips whitespace and comments */
+	const auto skip = [&text]( size_t i ){
+		while ( i < text.size() ) {
+			if ( isspace( (unsigned char)text[ i ] ) ) {
+				++i;
+			}
+			else if ( text.compare( i, 2, "//" ) == 0 ) {
+				while ( i < text.size() && text[ i ] != '\n' )
+					++i;
+			}
+			else if ( text.compare( i, 2, "/*" ) == 0 ) {
+				const size_t end = text.find( "*/", i + 2 );
+				i = ( end == std::string::npos )? text.size() : end + 2;
+			}
+			else{
+				break;
+			}
+		}
+		return i;
+	};
+
+	int numKept = 0;
+	for ( size_t i = skip( 0 ); i < text.size(); i = skip( i ) )
+	{
+		/* shader name */
+		const size_t nameStart = i;
+		while ( i < text.size() && !isspace( (unsigned char)text[ i ] ) && text[ i ] != '{' )
+			++i;
+		const std::string name = text.substr( nameStart, i - nameStart );
+
+		/* { } block, with nested stages */
+		i = skip( i );
+		if ( i >= text.size() || text[ i ] != '{' ) {
+			Sys_Warning( "Map shader file %s is malformed after %s, not keeping its q3map_mergeDecal shaders\n", path, name.c_str() );
+			return;
+		}
+		const size_t blockStart = i;
+		int depth = 0;
+		while ( i < text.size() ) {
+			const size_t j = skip( i );
+			if ( j != i ) {
+				i = j;
+				continue;
+			}
+			if ( text[ i ] == '{' ) {
+				++depth;
+			}
+			else if ( text[ i ] == '}' && --depth == 0 ) {
+				++i;
+				break;
+			}
+			++i;
+		}
+		if ( depth != 0 ) {
+			Sys_Warning( "Map shader file %s ends inside %s, not keeping its q3map_mergeDecal shaders\n", path, name.c_str() );
+			return;
+		}
+
+		const std::string block = text.substr( blockStart, i - blockStart );
+		if ( strIstr( block.c_str(), "q3map_mergedDecalShader" ) != nullptr ) {
+			g_keptMapShaderText += name + "\n" + block + "\n";
+			++numKept;
+		}
+	}
+
+	if ( numKept != 0 ) {
+		Sys_Printf( "%9d q3map_mergeDecal shaders kept from %s\n", numKept, path );
+	}
+}
+
+
+
+/*
+   BeginMapShaderFile() - ydnar
+   erases and starts a new map shader script
+   keepMergedDecalShaders (-light): carry the shaders the bsp stage generated for q3map_mergeDecal over,
+   and stop warning about missing images; the bsp stage passes false
+ */
+
+void BeginMapShaderFile( const char *mapFile, bool keepMergedDecalShaders ){
 	/* dummy check */
 	mapName.clear();
 	mapShaderFile = "";
+	g_keptMapShaderText.clear();
 	if ( strEmptyOrNull( mapFile ) ) {
 		return;
 	}
@@ -274,11 +371,18 @@ void BeginMapShaderFile( const char *mapFile ){
 	mapShaderFile = StringStream( PathFilenameless( mapFile ), "../", g_game->shaderPath, "/q3map2_", mapName.c_str(), ".shader" );
 	Sys_FPrintf( SYS_VRB, "Map has shader script %s\n", mapShaderFile.c_str() );
 
+	/* keep the bsp stage's shaders */
+	if ( keepMergedDecalShaders ) {
+		KeepMergedDecalShaders( mapShaderFile.c_str() );
+	}
+
 	/* remove it */
 	remove( mapShaderFile.c_str() );
 
 	/* stop making warnings about missing images */
-	g_warnImage = false;
+	if ( keepMergedDecalShaders ) {
+		g_warnImage = false;
+	}
 }
 
 
@@ -346,14 +450,14 @@ void WriteMapShaderFile(){
 
 
 
+static shaderInfo_t& AllocShaderInfo( const char *shaderName );
+
 /*
    CustomShader() - ydnar
    sets up a custom map shader
  */
 
 const shaderInfo_t& CustomShader( const shaderInfo_t *si, const char *find, char *replace ){
-	char shader[ MAX_QPATH ];
-	byte digest[ 16 ];
 	char            *srcShaderText, temp[ 8192 ], shaderText[ 8192 ];   /* ydnar: fixme (make this bigger?) */
 
 
@@ -451,11 +555,6 @@ const shaderInfo_t& CustomShader( const shaderInfo_t *si, const char *find, char
 		         si->shader.c_str() );
 	}
 
-	/* error check */
-	if ( ( strlen( mapName ) + 1 + 32 ) >= MAX_QPATH ) {
-		Error( "Custom shader name length (%d) exceeded. Shorten your map name.\n", MAX_QPATH - 1 );
-	}
-
 	/* do some bad find-replace */
 	if ( const char *found = strIstr( srcShaderText, find ) ) {
 		/* substitute 'find' with 'replace' */
@@ -471,6 +570,26 @@ const shaderInfo_t& CustomShader( const shaderInfo_t *si, const char *find, char
 		return *si;  /* testing just using the existing shader if this fails */
 	}
 
+	return CustomShaderFromText( *si, shaderText );
+}
+
+
+
+/*
+   CustomShaderFromText()
+   sets up a custom map shader with the given text, named by its hash, so identical texts share one shader
+   it starts as a copy of si's data
+ */
+
+shaderInfo_t& CustomShaderFromText( const shaderInfo_t& si, const char *shaderText ){
+	char shader[ MAX_QPATH ];
+	byte digest[ 16 ];
+
+	/* error check */
+	if ( ( strlen( mapName ) + 1 + 32 ) >= MAX_QPATH ) {
+		Error( "Custom shader name length (%d) exceeded. Shorten your map name.\n", MAX_QPATH - 1 );
+	}
+
 	/* make md4 hash of the shader text */
 	Com_BlockFullChecksum( shaderText, strlen( shaderText ), digest );
 
@@ -479,8 +598,9 @@ const shaderInfo_t& CustomShader( const shaderInfo_t *si, const char *find, char
 	         digest[ 0 ], digest[ 1 ], digest[ 2 ], digest[ 3 ], digest[ 4 ], digest[ 5 ], digest[ 6 ], digest[ 7 ],
 	         digest[ 8 ], digest[ 9 ], digest[ 10 ], digest[ 11 ], digest[ 12 ], digest[ 13 ], digest[ 14 ], digest[ 15 ] );
 
-	/* get shader */
-	shaderInfo_t& csi = ShaderInfoForShader( shader );
+	/* get shader (without loading images for it: it gets si's) */
+	auto found = shaderInfo.find_first( shader );
+	shaderInfo_t& csi = ( found != shaderInfo.end() )? *found : AllocShaderInfo( shader );
 
 	/* might be a preexisting shader */
 	if ( csi.custom ) {
@@ -488,7 +608,7 @@ const shaderInfo_t& CustomShader( const shaderInfo_t *si, const char *find, char
 	}
 
 	/* clone the existing shader data */
-	csi.copyData( *si );
+	csi.copyData( si );
 	csi.custom = true;
 
 	/* store new shader text */
@@ -574,6 +694,20 @@ static shaderInfo_t& AllocShaderInfo( const char *shaderName ){
 	si.lmCustomHeight = lmCustomSizeH;
 
 	/* return to sender */
+	return si;
+}
+
+
+
+/*
+   AllocShaderInfoCopy()
+   allocates a shader that starts as a finished copy of src (for compiler-internal stand-ins)
+ */
+
+shaderInfo_t& AllocShaderInfoCopy( const char *shaderName, const shaderInfo_t& src ){
+	shaderInfo_t& si = AllocShaderInfo( shaderName );
+	si.copyData( src );
+	si.custom = false;
 	return si;
 }
 
@@ -809,11 +943,8 @@ static void Parse1DMatrixAppend( ShaderTextCollector& text, int x, float *m ){
    parses a shader file into discrete shaderInfo_t
  */
 
-static void ParseShaderFile( const char *filename ){
+static void ParseShaderScript( const char *filename, bool keptMapShaders ){
 	ShaderTextCollector text;
-
-	/* load the shader */
-	LoadScriptFile( filename );
 
 	/* tokenize it */
 	while ( GetToken( true ) ) /* test for end of file */
@@ -1692,6 +1823,24 @@ static void ParseShaderFile( const char *filename ){
 					si.styleMarker = 2;
 				}
 
+				/* q3map_mergeDecal: brush faces with this shader are baked into the coplanar brush faces they cover */
+				else if ( striEqual( token, "q3map_mergeDecal" ) ) {
+					si.mergeDecal = true;
+				}
+
+				/* q3map_mergedDecalShader: marks a shader generated by q3map_mergeDecal (it follows its q3map_baseShader);
+				   its text is the whole material, so nothing inherited from the receiver may rewrite it */
+				else if ( striEqual( token, "q3map_mergedDecalShader" ) ) {
+					si.mergedDecalShader = true;
+					si.mergeDecal = false;
+					si.implicitMap = EImplicitMap::None;
+					si.styleMarker = 0;
+					si.polygonOffset = false;
+					si.cloneShader = nullptr;
+					si.backShader = nullptr;
+					si.remapShader = nullptr;
+				}
+
 				/* ydnar: default to searching for q3map_<surfaceparm> */
 #if 1
 				else
@@ -1723,9 +1872,21 @@ static void ParseShaderFile( const char *filename ){
 			//%		Sys_Printf( "%s\n", si.shaderText );
 		}
 
+		/* shaders kept from the map shader script are written to it again */
+		if ( keptMapShaders && si.mergedDecalShader ) {
+			si.custom = true;
+		}
+
 		/* ydnar: clear shader text buffer */
 		text.clear();
 	}
+}
+
+static void ParseShaderFile( const char *filename ){
+	/* load the shader */
+	LoadScriptFile( filename );
+
+	ParseShaderScript( filename, false );
 }
 
 
@@ -1837,6 +1998,13 @@ void LoadShaderInfo(){
 	for ( const CopiedString& file : shaderFiles )
 	{
 		ParseShaderFile( StringStream<64>( g_game->shaderPath, '/', file ) );
+	}
+
+	/* parse the q3map_mergeDecal shaders kept from the map shader script (after their q3map_baseShader receivers) */
+	if ( !g_keptMapShaderText.empty() ) {
+		ParseFromMemory( g_keptMapShaderText.c_str(), g_keptMapShaderText.size() );
+		ParseShaderScript( mapShaderFile.c_str(), true );
+		g_keptMapShaderText.clear();
 	}
 
 	/* emit some statistics */

@@ -613,10 +613,53 @@ const double SNAP_INT_TO_FLOAT = ( 1.0 / SNAP_FLOAT_TO_INT );
 
 static mapDrawSurface_t& DrawSurfaceForShader( const char *shader );
 
+/*
+   SideTexcoordForPoint()
+   the texture coordinates a brush side with shader si gives to the point vTranslated (entity origin already added)
+   texX, texY: ComputeAxisBase() of the side's plane normal
+ */
+
+static Vector2 SideTexcoordForPoint( const side_t& s, const shaderInfo_t& si, const Vector3& vTranslated, const Vector3& texX, const Vector3& texY ){
+	/* ydnar: tek-fu celshading support for flat shaded shit */
+	if ( flat ) {
+		return si.stFlat;
+	}
+
+	/* ydnar: gs mods: added support for explicit shader texcoord generation */
+	else if ( si.tcGen ) {
+		return Vector2( vector3_dot( si.vecs[ 0 ], vTranslated ),
+		                vector3_dot( si.vecs[ 1 ], vTranslated ) );
+	}
+
+	/* brush primitive texturing */
+	else if ( g_brushType == EBrushType::Bp ) {
+		/* calculate texture s/t from brush primitive texture matrix */
+		const float x = vector3_dot( vTranslated, texX );
+		const float y = vector3_dot( vTranslated, texY );
+		return Vector2( s.texMat[ 0 ][ 0 ] * x + s.texMat[ 0 ][ 1 ] * y + s.texMat[ 0 ][ 2 ],
+		                s.texMat[ 1 ][ 0 ] * x + s.texMat[ 1 ][ 1 ] * y + s.texMat[ 1 ][ 2 ] );
+	}
+
+	/* old quake-style or valve 220 texturing */
+	else {
+		/* nearest-axial projection */
+		Vector2 st( s.vecs[ 0 ][ 3 ] + vector3_dot( s.vecs[ 0 ].vec3(), vTranslated ),
+		            s.vecs[ 1 ][ 3 ] + vector3_dot( s.vecs[ 1 ].vec3(), vTranslated ) );
+		st[ 0 ] /= si.shaderWidth;
+		st[ 1 ] /= si.shaderHeight;
+		return st;
+	}
+}
+
+Vector2 SideTexcoordForPoint( const side_t& s, const shaderInfo_t& si, const Vector3& vTranslated ){
+	Vector3 texX, texY;
+	ComputeAxisBase( mapplanes[ s.planenum ].normal(), texX, texY );
+	return SideTexcoordForPoint( s, si, vTranslated, texX, texY );
+}
+
 mapDrawSurface_t *DrawSurfaceForSide( const entity_t& e, const brush_t& b, const side_t& s, const winding_t& w ){
 	shaderInfo_t        *si, *parent;
 	Vector3 texX, texY;
-	float x, y;
 	Vector3 vTranslated;
 	byte shaderIndexes[ 256 ];
 	float offsets[ 256 ];
@@ -697,34 +740,8 @@ mapDrawSurface_t *DrawSurfaceForSide( const entity_t& e, const brush_t& b, const
 				dv.xyz[ i ] = SNAP_INT_TO_FLOAT * floor( dv.xyz[ i ] * SNAP_FLOAT_TO_INT + 0.5 );
 		vTranslated = dv.xyz + e.originbrush_origin;
 
-		/* ydnar: tek-fu celshading support for flat shaded shit */
-		if ( flat ) {
-			dv.st = si->stFlat;
-		}
-
-		/* ydnar: gs mods: added support for explicit shader texcoord generation */
-		else if ( si->tcGen ) {
-			dv.st[ 0 ] = vector3_dot( si->vecs[ 0 ], vTranslated );
-			dv.st[ 1 ] = vector3_dot( si->vecs[ 1 ], vTranslated );
-		}
-
-		/* brush primitive texturing */
-		else if ( g_brushType == EBrushType::Bp ) {
-			/* calculate texture s/t from brush primitive texture matrix */
-			x = vector3_dot( vTranslated, texX );
-			y = vector3_dot( vTranslated, texY );
-			dv.st[ 0 ] = s.texMat[ 0 ][ 0 ] * x + s.texMat[ 0 ][ 1 ] * y + s.texMat[ 0 ][ 2 ];
-			dv.st[ 1 ] = s.texMat[ 1 ][ 0 ] * x + s.texMat[ 1 ][ 1 ] * y + s.texMat[ 1 ][ 2 ];
-		}
-
-		/* old quake-style or valve 220 texturing */
-		else {
-			/* nearest-axial projection */
-			dv.st[ 0 ] = s.vecs[ 0 ][ 3 ] + vector3_dot( s.vecs[ 0 ].vec3(), vTranslated );
-			dv.st[ 1 ] = s.vecs[ 1 ][ 3 ] + vector3_dot( s.vecs[ 1 ].vec3(), vTranslated );
-			dv.st[ 0 ] /= si->shaderWidth;
-			dv.st[ 1 ] /= si->shaderHeight;
-		}
+		/* texture coordinates */
+		dv.st = SideTexcoordForPoint( s, *si, vTranslated, texX, texY );
 
 		/* copy normal */
 		dv.normal = mapplanes[ s.planenum ].normal();
@@ -1131,6 +1148,20 @@ static void ClipSideIntoTree_r( const winding_t& w, side_t& side, const node_t *
 	if ( !node->opaque ) {
 		AddWindingToConvexHull( w, side.visibleHull, mapplanes[ side.planenum ].normal() );
 	}
+}
+
+
+
+/*
+   VisibleHullForWinding()
+   the convex hull of the parts of w (on side's plane) in non-opaque leaves, as ClipSidesIntoTree() makes it
+ */
+
+winding_t VisibleHullForWinding( const winding_t& w, const side_t& side, const tree_t& tree ){
+	side_t temp;
+	temp.planenum = side.planenum;
+	ClipSideIntoTree_r( w, temp, tree.headnode );
+	return std::move( temp.visibleHull );
 }
 
 
@@ -2950,6 +2981,11 @@ void FilterDrawsurfsIntoTree( entity_t& e, tree_t& tree ){
 
 			/* ydnar: bias the surface textures */
 			BiasSurfaceTextures( ds );
+
+			/* q3map_mergeDecal: the combined shader maps the decal from the final texture coordinates */
+			if ( si->mergeDecalPending != 0 ) {
+				ds.shaderInfo = si = &FinalizeMergedDecalSurface( e, ds );
+			}
 
 			/* ydnar: globalizing of fog volume handling (eek a hack) */
 			if ( &e != &entities[0] && !si->noFog ) {
