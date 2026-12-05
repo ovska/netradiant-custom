@@ -1289,6 +1289,18 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 
 	setState( state, delta, RENDER_OFFSETLINE, GL_POLYGON_OFFSET_LINE );
 
+	/* decal faces: pulled in front of the face they lie on, so they do not z-fight with it; lines keep their offset */
+	if ( delta & state & RENDER_OFFSETFILL ) {
+		gl().glPolygonOffset( -1, -2 );
+		gl().glEnable( GL_POLYGON_OFFSET_FILL );
+		GlobalOpenGL_debugAssertNoErrors();
+	}
+	else if ( delta & ~state & RENDER_OFFSETFILL ) {
+		gl().glDisable( GL_POLYGON_OFFSET_FILL );
+		gl().glPolygonOffset( -1, 1 );
+		GlobalOpenGL_debugAssertNoErrors();
+	}
+
 	if ( delta & state & RENDER_LIGHTING ) {
 		gl().glEnable( GL_LIGHTING );
 		gl().glEnable( GL_COLOR_MATERIAL );
@@ -2038,6 +2050,10 @@ void OpenGLShader::construct( const char* name ){
 				}
 			}
 			state.m_colour = Vector4( m_shader->getTexture()->color, 1 );
+
+			if ( ( m_shader->getFlags() & QER_DECAL ) != 0 ) {
+				state.m_state |= RENDER_OFFSETFILL;
+			}
 
 			if ( ( m_shader->getFlags() & QER_TRANS ) != 0 ) {
 				state.m_state |= RENDER_BLEND;

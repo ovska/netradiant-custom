@@ -817,6 +817,7 @@ void Scene_BrushConstructPrefab( scene::Graph& graph, EBrushPrefab type, std::si
 
 #include "filterbar.h"
 #include "select.h"
+#include "grid.h"
 extern bool g_brush_always_caulk;
 
 void Scene_BrushResize_Cuboid( scene::Node*& node, const AABB& bounds ){
@@ -1419,6 +1420,112 @@ void Select_Nodraw(){
 	Select_SetShader_Undo( GetCommonShader( "nodraw" ).c_str() );
 }
 
+
+/* Make Decal: on each selected brush face, a thin detail brush whose front face lies on the face (same plane, same
+   facing) and the rest of it behind, sized to the texture browser's texture at the default texture scale and centred
+   on the face; the texture is fitted to the front face once, the other faces are nodraw.
+   This is the layout q3map_mergeDecal expects; a polygonOffset decal shader draws it as well. */
+namespace
+{
+struct DecalTarget
+{
+	scene::Path parent;
+	PlanePoints planePoints;
+	Vector3 normal;
+	Vector3 centre;
+};
+
+void Brush_addPlaneFacing( Brush& brush, const DoubleVector3& a, DoubleVector3 b, DoubleVector3 c, const Vector3& outward, const char* shader ){
+	if ( vector3_dot( plane3_for_points( a, b, c ).normal(), outward ) < 0 ) {
+		std::swap( b, c );
+	}
+	brush.addPlane( a, b, c, shader, TextureTransform_getDefault() );
+}
+}
+
+void Select_MakeDecal(){
+	const char* shader = TextureBrowser_GetSelectedShader();
+
+	std::vector<DecalTarget> targets;
+	Scene_forEachVisibleBrush( GlobalSceneGraph(), [&targets]( BrushInstance& brush ){
+		Brush_ForEachFaceInstance( brush, [&targets, &brush]( FaceInstance& faceInstance ){
+			const Face& face = faceInstance.getFace();
+			if ( faceInstance.isSelected() && face.contributes() ) {
+				scene::Path parent( brush.path() );
+				parent.pop();
+				targets.push_back( DecalTarget{ parent, face.getPlane().planePoints(), face.getPlane().plane3().normal(), face.centroid() } );
+			}
+		} );
+	} );
+
+	if ( targets.empty() ) {
+		globalWarningStream() << "Make Decal: select the brush faces to put the decal on.\n";
+		return;
+	}
+
+	UndoableCommand undo( "brushMakeDecal" );
+
+	GlobalSelectionSystem().setSelectedAllComponents( false );
+	GlobalSelectionSystem().setSelectedAll( false );
+
+	const CopiedString nodraw = GetCommonShader( "nodraw" );
+	const float depth = GetGridSize();
+
+	for ( const DecalTarget& target : targets )
+	{
+		NodeSmartReference node( GlobalBrushCreator().createBrush() );
+		Brush& brush = *Node_getBrush( node );
+
+		/* the front face first, on the target face's own plane points: exactly coplanar */
+		Face& front = *brush.addPlane( target.planePoints[0], target.planePoints[1], target.planePoints[2], shader, TextureTransform_getDefault() );
+
+		/* the decal's size, from its texture */
+		const float width = front.getShader().width() * Texdef_getDefaultTextureScale();
+		const float height = front.getShader().height() * Texdef_getDefaultTextureScale();
+
+		/* image up: world up on walls, +Y on floors and ceilings; right: as seen from the front */
+		const Vector3& n = target.normal;
+		const Vector3 worldUp = std::fabs( n.z() ) < 0.9f? g_vector3_axis_z : g_vector3_axis_y;
+		const Vector3 up = vector3_normalised( worldUp - n * vector3_dot( worldUp, n ) );
+		const Vector3 right = vector3_cross( up, n );
+
+		const Vector3 r = right * ( width / 2 ), u = up * ( height / 2 ), back = n * -depth;
+		const DoubleVector3 topLeft( target.centre - r + u ), topRight( target.centre + r + u ),
+		                    bottomLeft( target.centre - r - u ), bottomRight( target.centre + r - u );
+
+		Brush_addPlaneFacing( brush, topLeft + back, topRight + back, bottomLeft + back, -n, nodraw.c_str() );
+		Brush_addPlaneFacing( brush, topLeft, topRight, topLeft + back, up, nodraw.c_str() );
+		Brush_addPlaneFacing( brush, bottomLeft, bottomRight, bottomLeft + back, -up, nodraw.c_str() );
+		Brush_addPlaneFacing( brush, topLeft, bottomLeft, topLeft + back, -right, nodraw.c_str() );
+		Brush_addPlaneFacing( brush, topRight, bottomRight, topRight + back, right, nodraw.c_str() );
+
+		/* the texture once across the front face, top left corner at st 0 0 */
+		{
+			const PlanePoints corners{ topLeft, topRight, bottomLeft };
+			const DoubleVector3 st[3]{ DoubleVector3( 0, 0, 0 ), DoubleVector3( 1, 0, 0 ), DoubleVector3( 0, 1, 0 ) };
+			TextureProjection projection;
+			Texdef_from_ST( projection, corners, st, front.getShader().width(), front.getShader().height() );
+			projection.m_brushprimit_texdef.removeScale( front.getShader().width(), front.getShader().height() );
+			front.SetTexdef( projection );
+		}
+
+		/* detail, so it never splits the bsp */
+		Brush_forEachFace( brush, []( Face& face ){ face.setDetail( true ); } );
+
+		if ( brush.hasContributingFaces() ) {
+			Node_getTraversable( target.parent.top() )->insert( node );
+			scene::Path path( target.parent );
+			path.push( makeReference( node.get() ) );
+			selectPath( path, true );
+		}
+		else{
+			globalWarningStream() << "Make Decal: could not build the decal brush.\n";
+		}
+	}
+
+	SceneChangeNotify();
+}
+
 class BrushMakeSided
 {
 	std::size_t m_count;
@@ -1504,6 +1611,7 @@ void Brush_registerCommands(){
 	GlobalCommands_insert( "MakeStructural", makeCallbackF( Select_MakeStructural ), QKeySequence( "Alt+S" ) );
 	GlobalCommands_insert( "CaulkSelection", makeCallbackF( Select_Caulk ) );
 	GlobalCommands_insert( "NodrawSelection", makeCallbackF( Select_Nodraw ) );
+	GlobalCommands_insert( "MakeDecal", makeCallbackF( Select_MakeDecal ), QKeySequence( "Ctrl+Alt+D" ) );
 }
 
 void Brush_constructMenu( QMenu* menu ){
@@ -1546,6 +1654,7 @@ void Brush_constructMenu( QMenu* menu ){
 	create_menu_item_with_mnemonic( menu, "AutoCaulk Selected", "AutoCaulkSelected" );
 	create_menu_item_with_mnemonic( menu, "Caulk Selection", "CaulkSelection" );
 	create_menu_item_with_mnemonic( menu, "Nodraw Selection", "NodrawSelection" );
+	create_menu_item_with_mnemonic( menu, "Make Decal on Faces", "MakeDecal" );
 
 	command_connect_accelerator( "Brush3Sided" );
 	command_connect_accelerator( "Brush4Sided" );

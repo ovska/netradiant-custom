@@ -1198,6 +1198,9 @@ bool ShaderTemplate::parseQuake3( Tokeniser& tokeniser ){
 			else if ( string_equal_nocase( token, "qer_editorimage" ) ) {
 				RETURN_FALSE_IF_FAIL( Tokeniser_parseTextureName( tokeniser, m_textureName ) );
 			}
+			else if ( string_equal_nocase( token, "polygonOffset" ) || string_equal_nocase( token, "q3map_mergeDecal" ) ) {
+				m_nFlags |= QER_DECAL;
+			}
 			else if ( string_equal_nocase( token, "qer_alphafunc" ) ) {
 				const char* alphafunc = tokeniser.getToken();
 
