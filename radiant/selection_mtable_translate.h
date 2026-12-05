@@ -366,3 +366,50 @@ public:
 		m_snapBounds.set0( start );
 	}
 };
+
+/// drag selected primitives on the plane of the face the drag started from (camera, Shift+Ctrl)
+/// snaps to the grid along world axes on axial planes and along the plane's own up/right otherwise
+/// (no shift axis snap: shift is still held from the shift+ctrl that started the drag)
+class TranslateOnPlane : public Manipulatable
+{
+	Plane3 m_plane;
+	Vector3 m_start;
+	Vector3 m_up;
+	Vector3 m_right;
+	bool m_axial;
+	Translatable& m_translatable;
+public:
+	TranslateOnPlane( Translatable& translatable ) : m_translatable( translatable ){
+	}
+	void set0( const Plane3& plane ){
+		m_plane = plane;
+		const Vector3& n = m_plane.normal();
+		m_axial = std::fabs( n[vector3_max_abs_component_index( n )] ) > 1 - 1e-6;
+		/* the plane's own axes: world up projected onto it, or +Y on floors and ceilings */
+		const Vector3 worldUp = std::fabs( n.z() ) < 0.9f? g_vector3_axis_z : g_vector3_axis_y;
+		m_up = vector3_normalised( worldUp - n * vector3_dot( worldUp, n ) );
+		m_right = vector3_cross( m_up, n );
+	}
+	void Construct( const Matrix4& device2manip, const DeviceVector device_point, const AABB& bounds, const Vector3& transform_origin ) override {
+		m_start = point_on_plane( m_plane, m_view->GetViewMatrix(), device_point );
+	}
+	void Transform( const Matrix4& manip2object, const Matrix4& device2manip, const DeviceVector device_point ) override {
+		/* seen edge on, the cursor ray hardly meets the plane */
+		if ( m_view->fill() && std::fabs( vector3_dot( m_view->getViewDir(), m_plane.normal() ) ) < 0.02f ) {
+			return;
+		}
+		Vector3 current = point_on_plane( m_plane, m_view->GetViewMatrix(), device_point ) - m_start;
+		current -= m_plane.normal() * vector3_dot( current, m_plane.normal() ); /* exactly on the plane */
+
+		if ( m_axial ) {
+			vector3_snap( current, GetSnapGridSize() ); /* the normal component is zero and stays so */
+		}
+		else{
+			const float u = float_snapped( vector3_dot( current, m_up ), GetSnapGridSize() );
+			const float r = float_snapped( vector3_dot( current, m_right ), GetSnapGridSize() );
+			current = m_up * u + m_right * r;
+		}
+
+		m_translatable.translate( current );
+	}
+};

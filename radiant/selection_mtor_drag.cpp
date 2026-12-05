@@ -366,6 +366,10 @@ class ResizeTranslatable : public Translatable
 	}
 };
 
+/* Shift+Ctrl (Shift+Cmd on macOS): free in the camera at mouse down, where Ctrl alone selects faces and macOS turns
+   Control+click into a right click */
+const ModifierFlags c_modifier_dragOnPlane = c_modifierShift | c_modifierControl;
+
 class DragManipulatorImpl final : public DragManipulator
 {
 	ResizeTranslatable m_resize;
@@ -374,14 +378,16 @@ class DragManipulatorImpl final : public DragManipulator
 	TranslateFreeXY_Z m_freeDragXY_Z;
 	DragNewBrush m_dragNewBrush;
 	DragExtrudeFaces m_dragExtrudeFaces;
+	TranslateOnPlane m_dragOnPlane;
 	bool m_dragSelected; //drag selected primitives or components
+	bool m_dragPlane; //drag selected primitives on the plane of the face dragged from, in cam with shift+ctrl
 	bool m_selected; //components selected temporally for drag
 	bool m_selected2; //planeselectables in cam with alt
 	bool m_newBrush;
 	bool m_extrudeFaces;
 public:
 	DragManipulatorImpl( Translatable& translatable, AllTransformable& transformable ) :
-		m_resize(), m_freeResize( m_resize ), m_axisResize( m_resize ), m_freeDragXY_Z( translatable, transformable ), m_renderCircle( 2 << 3 ){
+		m_resize(), m_freeResize( m_resize ), m_axisResize( m_resize ), m_freeDragXY_Z( translatable, transformable ), m_dragOnPlane( translatable ), m_renderCircle( 2 << 3 ){
 		setSelected( false );
 		draw_circle( m_renderCircle.m_vertices.size() >> 3, 5, m_renderCircle.m_vertices.data(), RemapXYZ() );
 	}
@@ -395,6 +401,8 @@ public:
 			return &m_freeResize;
 		else if( m_selected2 )
 			return &m_axisResize;
+		else if( m_dragPlane )
+			return &m_dragOnPlane;
 		else
 			return &m_freeDragXY_Z;
 	}
@@ -416,6 +424,12 @@ public:
 					}
 					else{ // alt vertices drag
 						m_selected = selection_selectVerticesOrFaceVertices( test );
+					}
+				}
+				else if( g_modifiers == c_modifier_dragOnPlane && view.fill() ){ // drag on the plane of the selected brush face under the cursor
+					if( const auto planeData = Scene_forEachSelectedBrush_bestPlane( test ); planeData.valid() && planeData.direct() ){
+						m_dragPlane = true;
+						m_dragOnPlane.set0( planeData.m_plane );
 					}
 				}
 				else if( g_modifiers == c_modifierNone ){
@@ -482,13 +496,14 @@ public:
 
 	void setSelected( bool select ) override {
 		m_dragSelected = select;
+		m_dragPlane = select;
 		m_selected = select;
 		m_selected2 = select;
 		m_newBrush = select;
 		m_extrudeFaces = select;
 	}
 	bool isSelected() const override {
-		return m_dragSelected || m_selected || m_selected2 || m_newBrush || m_extrudeFaces;
+		return m_dragSelected || m_dragPlane || m_selected || m_selected2 || m_newBrush || m_extrudeFaces;
 	}
 
 	void render( Renderer& renderer, const VolumeTest& volume, const Matrix4& pivot2world ) override {
@@ -546,6 +561,14 @@ public:
 								Scene_forEachVisibleSelectedBrush( gatherPolygonsByPlane );
 							}
 						}
+					}
+				}
+				else if( g_modifiers == c_modifier_dragOnPlane && view.fill() ){ // drag on plane: the faces on the plane under the cursor
+					if( const auto planeData = Scene_forEachSelectedBrush_bestPlane( test ); planeData.valid() && planeData.direct() ){
+						auto gatherPolygonsByPlane = [plane = planeData.m_plane, &polygons]( BrushInstance& brushInstance ){
+							brushInstance.gatherPolygonsByPlane( plane, polygons );
+						};
+						Scene_forEachVisibleSelectedBrush( gatherPolygonsByPlane );
 					}
 				}
 			}
