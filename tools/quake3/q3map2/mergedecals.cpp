@@ -25,12 +25,13 @@
    Each such receiver face is cut along the decal's outline; the uncovered pieces
    keep the receiver's shader, the covered pieces get a generated shader that
    draws the receiver's base texture, blends the decal over it and then applies
-   the receiver's lightmap:
+   the receiver's lightmap. The generated shaders go to their own script,
+   scripts/q3map2_<mapname>_decals.shader, which -bsp rewrites and -light only reads:
 
      <mapname>/<hash>
      {
        q3map_baseShader <receiver>      // compiler-side properties (also in -light)
-       q3map_mergedDecalShader          // kept by -light when it rewrites the map shader file
+       q3map_mergedDecalShader          // keeps the receiver's properties from rewriting it
        <receiver's renderer directives>
        { map <receiver base>  rgbGen identity }
        { map <decal image>  blendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA  rgbGen identity
@@ -74,6 +75,7 @@ namespace
 constexpr float MERGE_CLIP_EPSILON = 0.1f;   /* windings this close to a decal edge are not cut by it */
 constexpr float MERGE_MIN_AREA = 0.5f;       /* pieces smaller than this (square units) are slivers */
 constexpr float MERGE_REPORT_AREA = 1.0f;    /* unmerged decal area that is reported */
+constexpr double MERGED_DECAL_ST_EPSILON = 1.0 / 4096; /* decal st error (1 = the decal image) a shared or rounded transform may have */
 
 
 
@@ -646,6 +648,9 @@ std::map<std::tuple<const shaderInfo_t*, size_t, std::array<long long, 6>>, size
 std::map<const shaderInfo_t*, ReceiverInfo> g_receivers;
 std::deque<side_t> g_mergeSides;    /* sides referenced by the drawsurfs made here */
 std::set<const shaderInfo_t*> g_mergedShaders;
+/* the generated shaders by their text without the transform, with the transform each has: a surface that one of
+   them already serves within MERGED_DECAL_ST_EPSILON reuses it, so placements that agree share one shader */
+std::map<std::string, std::vector<std::pair<std::array<double, 6>, shaderInfo_t*>>> g_mergedByText;
 int g_numMergeFailures;
 
 const ReceiverInfo& ReceiverInfoFor( const shaderInfo_t& si ){
@@ -726,7 +731,7 @@ bool Solve3( double m[ 3 ][ 3 ], double b[ 3 ], double x[ 3 ] ){
 	return true;
 }
 
-std::string FormatNumber( double value ){
+std::string FormatNumber( double value, int decimals ){
 	if ( std::fabs( value - std::round( value ) ) < 1e-6 ) {
 		value = std::round( value );
 	}
@@ -734,7 +739,7 @@ std::string FormatNumber( double value ){
 		value = 0;  /* no -0 */
 	}
 	char buffer[ 64 ];
-	snprintf( buffer, sizeof( buffer ), "%.6f", value );
+	snprintf( buffer, sizeof( buffer ), "%.*f", decimals, value );
 	/* trim zeros */
 	char *end = buffer + strlen( buffer ) - 1;
 	while ( *end == '0' )
@@ -1047,25 +1052,17 @@ shaderInfo_t& FinalizeMergedDecalSurface( const entity_t& e, const mapDrawSurfac
 		return *const_cast<shaderInfo_t*>( pm.receiver );
 	}
 
-	/* the rounded transform must still map the verts */
-	const std::array<double, 6> t{ xs[ 0 ], xs[ 1 ], xs[ 2 ], xt[ 0 ], xt[ 1 ], xt[ 2 ] };
-	std::array<std::string, 6> text;
-	std::array<double, 6> rounded;
-	for ( size_t i = 0; i < 6; ++i ) {
-		text[ i ] = FormatNumber( t[ i ] );
-		rounded[ i ] = atof( text[ i ].c_str() );
-	}
-	double error = 0;
-	for ( size_t i = 0; i < ds.verts.size(); ++i )
-	{
-		const Vector2& st = ds.verts[ i ].st;
-		value_maximize( error, std::fabs( rounded[ 0 ] * st[ 0 ] + rounded[ 1 ] * st[ 1 ] + rounded[ 2 ] - decalST[ i ][ 0 ] ) );
-		value_maximize( error, std::fabs( rounded[ 3 ] * st[ 0 ] + rounded[ 4 ] * st[ 1 ] + rounded[ 5 ] - decalST[ i ][ 1 ] ) );
-	}
-	if ( error > 1e-3 ) {
-		Sys_Warning( "q3map_mergeDecal: decal texture coordinates of %s on %s are off by up to %f\n",
-		             d.si->shader.c_str(), pm.receiver->shader.c_str(), error );
-	}
+	/* how far a transform puts the verts from their decal st */
+	const auto errorOf = [&]( const std::array<double, 6>& r ){
+		double error = 0;
+		for ( size_t i = 0; i < ds.verts.size(); ++i )
+		{
+			const Vector2& st = ds.verts[ i ].st;
+			value_maximize( error, std::fabs( r[ 0 ] * st[ 0 ] + r[ 1 ] * st[ 1 ] + r[ 2 ] - decalST[ i ][ 0 ] ) );
+			value_maximize( error, std::fabs( r[ 3 ] * st[ 0 ] + r[ 4 ] * st[ 1 ] + r[ 5 ] - decalST[ i ][ 1 ] ) );
+		}
+		return error;
+	};
 
 	/* the combined material: base, decal blended over it, lightmap
 	   tcMod transform <m00> <m01> <m10> <m11> <t0> <t1>: s' = s * m00 + t * m10 + t0, t' = s * m01 + t * m11 + t1 */
@@ -1082,7 +1079,9 @@ shaderInfo_t& FinalizeMergedDecalSurface( const entity_t& e, const mapDrawSurfac
 	              "\t\t" + d.mapLine + "\n"
 	              "\t\tblendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA\n"
 	              "\t\trgbGen identity\n"
-	              "\t\ttcMod transform " + text[ 0 ] + " " + text[ 3 ] + " " + text[ 1 ] + " " + text[ 4 ] + " " + text[ 2 ] + " " + text[ 5 ] + "\n"
+	              "\t\ttcMod transform ";
+	const size_t transformAt = shaderText.size();
+	shaderText += "\n"
 	              "\t}\n"
 	              "\t{\n"
 	              "\t\tmap $lightmap\n"
@@ -1091,6 +1090,36 @@ shaderInfo_t& FinalizeMergedDecalSurface( const entity_t& e, const mapDrawSurfac
 	              "\t}\n"
 	              "}\n";
 
+	/* an earlier shader of the same decal on the same receiver that already serves this surface */
+	auto& sameText = g_mergedByText[ shaderText ];
+	for ( const auto& [ transform, shader ] : sameText )
+		if ( errorOf( transform ) <= MERGED_DECAL_ST_EPSILON ) {
+			return *shader;
+		}
+
+	/* the transform with the fewest decimals that still maps the verts: fit noise does not split shaders */
+	const std::array<double, 6> t{ xs[ 0 ], xs[ 1 ], xs[ 2 ], xt[ 0 ], xt[ 1 ], xt[ 2 ] };
+	std::array<std::string, 6> text;
+	std::array<double, 6> rounded;
+	double error = 0;
+	for ( int decimals = 1; decimals <= 6; ++decimals )
+	{
+		for ( size_t i = 0; i < 6; ++i ) {
+			text[ i ] = FormatNumber( t[ i ], decimals );
+			rounded[ i ] = atof( text[ i ].c_str() );
+		}
+		error = errorOf( rounded );
+		if ( error <= MERGED_DECAL_ST_EPSILON ) {
+			break;
+		}
+	}
+	if ( error > 1e-3 ) {
+		Sys_Warning( "q3map_mergeDecal: decal texture coordinates of %s on %s are off by up to %f\n",
+		             d.si->shader.c_str(), pm.receiver->shader.c_str(), error );
+	}
+	shaderText.insert( transformAt, text[ 0 ] + " " + text[ 3 ] + " " + text[ 1 ] + " " + text[ 4 ] + " " + text[ 2 ] + " " + text[ 5 ] );
+
+	/* identical texts share one shader by name */
 	shaderInfo_t& csi = CustomShaderFromText( *pm.receiver, shaderText.c_str() );
 	csi.mergedDecalShader = true;
 	csi.mergeDecal = false;
@@ -1103,6 +1132,7 @@ shaderInfo_t& FinalizeMergedDecalSurface( const entity_t& e, const mapDrawSurfac
 	csi.remapShader = nullptr;
 
 	if ( g_mergedShaders.insert( &csi ).second ) {
+		sameText.emplace_back( rounded, &csi );
 		Sys_FPrintf( SYS_VRB, "q3map_mergeDecal: %s = %s on %s\n", csi.shader.c_str(), d.si->shader.c_str(), pm.receiver->shader.c_str() );
 	}
 	return csi;

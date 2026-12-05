@@ -256,110 +256,17 @@ bool ApplySurfaceParm( const char *name, int *contentFlags, int *surfaceFlags, i
 
 
 /*
-   KeepMergedDecalShaders()
-   copies the shaders that q3map_mergeDecal generated in the bsp stage (marked by q3map_mergedDecalShader)
-   out of the map shader script before it is erased; LoadShaderInfo() parses them back as custom shaders
+   map shader scripts
+   q3map2_<mapname>.shader: the shaders -light generates (light styles, external lightmaps); -light erases and rewrites it
+   q3map2_<mapname>_decals.shader: the shaders q3map_mergeDecal generates; -bsp erases and rewrites it, -light only reads it
  */
 
-static std::string g_keptMapShaderText;
+static CopiedString g_mergedDecalShaderFile;
 
-static void KeepMergedDecalShaders( const char *path ){
-	g_keptMapShaderText.clear();
-
-	FILE *file = fopen( path, "rb" );
-	if ( file == nullptr ) {
-		return;
-	}
-	std::string text;
-	char buffer[ 4096 ];
-	for ( size_t n; ( n = fread( buffer, 1, sizeof( buffer ), file ) ) > 0; )
-		text.append( buffer, n );
-	fclose( file );
-
-	/* skips whitespace and comments */
-	const auto skip = [&text]( size_t i ){
-		while ( i < text.size() ) {
-			if ( isspace( (unsigned char)text[ i ] ) ) {
-				++i;
-			}
-			else if ( text.compare( i, 2, "//" ) == 0 ) {
-				while ( i < text.size() && text[ i ] != '\n' )
-					++i;
-			}
-			else if ( text.compare( i, 2, "/*" ) == 0 ) {
-				const size_t end = text.find( "*/", i + 2 );
-				i = ( end == std::string::npos )? text.size() : end + 2;
-			}
-			else{
-				break;
-			}
-		}
-		return i;
-	};
-
-	int numKept = 0;
-	for ( size_t i = skip( 0 ); i < text.size(); i = skip( i ) )
-	{
-		/* shader name */
-		const size_t nameStart = i;
-		while ( i < text.size() && !isspace( (unsigned char)text[ i ] ) && text[ i ] != '{' )
-			++i;
-		const std::string name = text.substr( nameStart, i - nameStart );
-
-		/* { } block, with nested stages */
-		i = skip( i );
-		if ( i >= text.size() || text[ i ] != '{' ) {
-			Sys_Warning( "Map shader file %s is malformed after %s, not keeping its q3map_mergeDecal shaders\n", path, name.c_str() );
-			return;
-		}
-		const size_t blockStart = i;
-		int depth = 0;
-		while ( i < text.size() ) {
-			const size_t j = skip( i );
-			if ( j != i ) {
-				i = j;
-				continue;
-			}
-			if ( text[ i ] == '{' ) {
-				++depth;
-			}
-			else if ( text[ i ] == '}' && --depth == 0 ) {
-				++i;
-				break;
-			}
-			++i;
-		}
-		if ( depth != 0 ) {
-			Sys_Warning( "Map shader file %s ends inside %s, not keeping its q3map_mergeDecal shaders\n", path, name.c_str() );
-			return;
-		}
-
-		const std::string block = text.substr( blockStart, i - blockStart );
-		if ( strIstr( block.c_str(), "q3map_mergedDecalShader" ) != nullptr ) {
-			g_keptMapShaderText += name + "\n" + block + "\n";
-			++numKept;
-		}
-	}
-
-	if ( numKept != 0 ) {
-		Sys_Printf( "%9d q3map_mergeDecal shaders kept from %s\n", numKept, path );
-	}
-}
-
-
-
-/*
-   BeginMapShaderFile() - ydnar
-   erases and starts a new map shader script
-   keepMergedDecalShaders (-light): carry the shaders the bsp stage generated for q3map_mergeDecal over,
-   and stop warning about missing images; the bsp stage passes false
- */
-
-void BeginMapShaderFile( const char *mapFile, bool keepMergedDecalShaders ){
-	/* dummy check */
+static void SetMapShaderFiles( const char *mapFile ){
 	mapName.clear();
 	mapShaderFile = "";
-	g_keptMapShaderText.clear();
+	g_mergedDecalShaderFile = "";
 	if ( strEmptyOrNull( mapFile ) ) {
 		return;
 	}
@@ -367,72 +274,105 @@ void BeginMapShaderFile( const char *mapFile, bool keepMergedDecalShaders ){
 	/* extract map name */
 	mapName( PathFilename( mapFile ) );
 
-	/* append ../scripts/q3map2_<mapname>.shader */
-	mapShaderFile = StringStream( PathFilenameless( mapFile ), "../", g_game->shaderPath, "/q3map2_", mapName.c_str(), ".shader" );
-	Sys_FPrintf( SYS_VRB, "Map has shader script %s\n", mapShaderFile.c_str() );
+	/* ../scripts/q3map2_<mapname>.shader and ../scripts/q3map2_<mapname>_decals.shader */
+	const auto scripts = StringStream( PathFilenameless( mapFile ), "../", g_game->shaderPath, "/q3map2_", mapName.c_str() );
+	mapShaderFile = StringStream( scripts, ".shader" );
+	g_mergedDecalShaderFile = StringStream( scripts, "_decals.shader" );
+}
 
-	/* keep the bsp stage's shaders */
-	if ( keepMergedDecalShaders ) {
-		KeepMergedDecalShaders( mapShaderFile.c_str() );
-	}
-
-	/* remove it */
-	remove( mapShaderFile.c_str() );
-
-	/* stop making warnings about missing images */
-	if ( keepMergedDecalShaders ) {
-		g_warnImage = false;
-	}
+/* a q3map_mergeDecal shader script: q3map2_*_decals.shader; LoadShaderInfo() reads only this map's, and after all others */
+static bool IsMergedDecalShaderFile( const char *file ){
+	const char *name = path_get_filename_start( file );
+	return striEqualPrefix( name, "q3map2_" ) && striEqualSuffix( name, "_decals.shader" );
 }
 
 
 
 /*
-   WriteMapShaderFile() - ydnar
-   writes a shader to the map shader script
+   BeginMapShaderFile() - ydnar
+   erases and starts a new map shader script (-light)
  */
 
-void WriteMapShaderFile(){
-	/* dummy check */
+void BeginMapShaderFile( const char *mapFile ){
+	SetMapShaderFiles( mapFile );
 	if ( mapShaderFile.empty() ) {
+		return;
+	}
+	Sys_FPrintf( SYS_VRB, "Map has shader script %s\n", mapShaderFile.c_str() );
+
+	/* remove it */
+	remove( mapShaderFile.c_str() );
+}
+
+
+
+/*
+   BeginMergedDecalShaderFile()
+   erases and starts the q3map_mergeDecal shader script (-bsp); the map shader script is left to -light
+ */
+
+void BeginMergedDecalShaderFile( const char *mapFile ){
+	SetMapShaderFiles( mapFile );
+	mapShaderFile = "";
+	if ( g_mergedDecalShaderFile.empty() ) {
+		return;
+	}
+	Sys_FPrintf( SYS_VRB, "Map has q3map_mergeDecal shader script %s\n", g_mergedDecalShaderFile.c_str() );
+
+	/* remove it: a map without merged decals leaves none behind */
+	remove( g_mergedDecalShaderFile.c_str() );
+}
+
+
+
+/*
+   WriteShaderFile()
+   writes the custom shaders that pass the filter to a shader script
+ */
+
+template<typename Filter>
+static void WriteShaderFile( const char *path, const char *header, Filter filter ){
+	/* dummy check */
+	if ( strEmptyOrNull( path ) ) {
 		return;
 	}
 
 	/* are there any custom shaders? */
-	if( std::ranges::none_of( shaderInfo, &shaderInfo_t::custom ) )
+	const auto wanted = [&filter]( const shaderInfo_t& si ){
+		return si.custom && !strEmptyOrNull( si.shaderText ) && filter( si );
+	};
+	if( std::ranges::none_of( shaderInfo, wanted ) )
 		return;
 
 	/* note it */
-	Sys_FPrintf( SYS_VRB, "--- WriteMapShaderFile ---\n" );
-	Sys_FPrintf( SYS_VRB, "Writing %s", mapShaderFile.c_str() );
+	Sys_FPrintf( SYS_VRB, "Writing %s", path );
 
 	/* ensure folder exists */
-	Q_mkdir( StringStream( PathFilenameless( mapShaderFile.c_str() ) ) );
+	Q_mkdir( StringStream( PathFilenameless( path ) ) );
 
 	/* open shader file */
-	FILE *file = fopen( mapShaderFile.c_str(), "wt" );
+	FILE *file = fopen( path, "wt" );
 	if ( file == nullptr ) {
-		Sys_Warning( "Unable to open map shader file %s for writing\n", mapShaderFile.c_str() );
+		Sys_Warning( "Unable to open map shader file %s for writing\n", path );
 		return;
 	}
 
 	/* print header */
 	fprintf( file,
-	         "// Custom shader file for %s.bsp\n"
+	         "// %s for %s.bsp\n"
 	         "// Generated by Q3Map2 (ydnar)\n"
 	         "// Do not edit! This file is overwritten on recompiles.\n\n",
-	         mapName.c_str() );
+	         header, mapName.c_str() );
 
 	/* walk the shader list */
 	int num = 0;
 	for ( const shaderInfo_t& si : shaderInfo )
 	{
-		if ( si.custom && !strEmptyOrNull( si.shaderText ) ) {
+		if ( wanted( si ) ) {
 			num++;
 
 			/* print it to the file */
 			fprintf( file, "%s%s\n", si.shader.c_str(), si.shaderText );
-			//Sys_Printf( "%s%s\n", si.shader.c_str(), si.shaderText ); /* FIXME: remove debugging code */
 
 			Sys_FPrintf( SYS_VRB, "." );
 		}
@@ -446,6 +386,32 @@ void WriteMapShaderFile(){
 
 	/* print some stats */
 	Sys_Printf( "%9d custom shaders emitted\n", num );
+}
+
+
+
+/*
+   WriteMapShaderFile() - ydnar
+   writes the custom shaders to the map shader script
+ */
+
+void WriteMapShaderFile(){
+	Sys_FPrintf( SYS_VRB, "--- WriteMapShaderFile ---\n" );
+	WriteShaderFile( mapShaderFile.c_str(), "Custom shader file",
+	                 []( const shaderInfo_t& si ){ return !si.mergedDecalShader; } );
+}
+
+
+
+/*
+   WriteMergedDecalShaderFile()
+   writes the shaders q3map_mergeDecal generated to their own script
+ */
+
+void WriteMergedDecalShaderFile(){
+	Sys_FPrintf( SYS_VRB, "--- WriteMergedDecalShaderFile ---\n" );
+	WriteShaderFile( g_mergedDecalShaderFile.c_str(), "q3map_mergeDecal shader file",
+	                 []( const shaderInfo_t& si ){ return si.mergedDecalShader; } );
 }
 
 
@@ -943,7 +909,7 @@ static void Parse1DMatrixAppend( ShaderTextCollector& text, int x, float *m ){
    parses a shader file into discrete shaderInfo_t
  */
 
-static void ParseShaderScript( const char *filename, bool keptMapShaders ){
+static void ParseShaderScript( const char *filename ){
 	ShaderTextCollector text;
 
 	/* tokenize it */
@@ -1872,11 +1838,6 @@ static void ParseShaderScript( const char *filename, bool keptMapShaders ){
 			//%		Sys_Printf( "%s\n", si.shaderText );
 		}
 
-		/* shaders kept from the map shader script are written to it again */
-		if ( keptMapShaders && si.mergedDecalShader ) {
-			si.custom = true;
-		}
-
 		/* ydnar: clear shader text buffer */
 		text.clear();
 	}
@@ -1886,7 +1847,7 @@ static void ParseShaderFile( const char *filename ){
 	/* load the shader */
 	LoadScriptFile( filename );
 
-	ParseShaderScript( filename, false );
+	ParseShaderScript( filename );
 }
 
 
@@ -1994,17 +1955,24 @@ void LoadShaderInfo(){
 		shaderFiles = vfsListShaderFiles( g_game->shaderPath );
 	}
 
-	/* parse the shader files */
+	/* parse the shader files; q3map_mergeDecal scripts refer to their receivers by q3map_baseShader,
+	   which must be parsed first, and only this map's are of use */
 	for ( const CopiedString& file : shaderFiles )
 	{
-		ParseShaderFile( StringStream<64>( g_game->shaderPath, '/', file ) );
+		if ( !IsMergedDecalShaderFile( file.c_str() ) ) {
+			ParseShaderFile( StringStream<64>( g_game->shaderPath, '/', file ) );
+		}
 	}
 
-	/* parse the q3map_mergeDecal shaders kept from the map shader script (after their q3map_baseShader receivers) */
-	if ( !g_keptMapShaderText.empty() ) {
-		ParseFromMemory( g_keptMapShaderText.c_str(), g_keptMapShaderText.size() );
-		ParseShaderScript( mapShaderFile.c_str(), true );
-		g_keptMapShaderText.clear();
+	/* this map's q3map_mergeDecal shaders, last (-bsp erased it before) */
+	if ( !g_mergedDecalShaderFile.empty() && FileExists( g_mergedDecalShaderFile.c_str() ) ) {
+		const MemBuffer buffer = LoadFile( g_mergedDecalShaderFile.c_str() );
+		ParseFromMemory( buffer.data(), buffer.size() );
+		/* their names have no images */
+		const bool oldWarnImage = std::exchange( g_warnImage, false );
+		ParseShaderScript( g_mergedDecalShaderFile.c_str() );
+		g_warnImage = oldWarnImage;
+		Sys_Printf( "Loaded q3map_mergeDecal shaders from %s\n", g_mergedDecalShaderFile.c_str() );
 	}
 
 	/* emit some statistics */

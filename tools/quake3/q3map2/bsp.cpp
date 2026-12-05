@@ -917,8 +917,8 @@ int BSPMain( Args& args ){
 		return 0;
 	}
 
-	/* start a new map shader script for the q3map_mergeDecal shaders (-light keeps them) */
-	BeginMapShaderFile( StringStream( source, ".bsp" ), false );
+	/* start a new shader script for the q3map_mergeDecal shaders */
+	BeginMergedDecalShaderFile( StringStream( source, ".bsp" ) );
 
 	/* load shaders */
 	LoadShaderInfo();
@@ -953,7 +953,7 @@ int BSPMain( Args& args ){
 	EndBSPFile( true );
 
 	/* write the shaders q3map_mergeDecal generated */
-	WriteMapShaderFile();
+	WriteMergedDecalShaderFile();
 
 	/* remove temp map source file if appropriate */
 	if ( !strEmpty( tempSource ) ) {
