@@ -8,7 +8,8 @@
 
    - a vertical ray is traced down at every sample point along each curtain line;
    - the ray must first meet a sky brush (so the point is open to the sky), and the snow then
-     ends on the first solid brush or patch below it (the ground or a roof);
+     ends on the first solid brush, liquid (water, slime, lava) or patch below it (the ground,
+     a roof or a water surface);
    - samples are taken every step and refined by bisection where the column opens or closes and
      where the ground isn't straight between two samples, so roof edges, steps and slope changes
      are found to a 16th of a unit;
@@ -18,7 +19,8 @@
      curtain is split at the crest;
    - the bottom never comes out of the bottom of the brushes it lands on: where it would, e.g. a
      thin roof next to lower ground, the curtain is cut at the edge and continues in a new brush;
-     patches have no thickness, so the space under them is not checked;
+     patches have no thickness, so the space under them is not checked; liquids are see-through,
+     so over them the bottom stays exactly on the surface;
    - curtains end a margin away from roofs, walls and height jumps larger than tolerance;
    - each continuous stretch becomes one nodraw brush with a single snowfall face.
 
@@ -78,6 +80,7 @@ struct Item
 	float lo, hi;
 	bool sky;
 	bool surface; // a patch triangle: no thickness, nothing known about what is under it
+	bool liquid;  // water, slime, lava: snow lands on its surface but it is see-through, so nothing may go under it
 };
 
 struct Column
@@ -99,6 +102,7 @@ struct TraceWorld
 	{
 		const brush_t *brush;
 		bool sky;
+		bool liquid;
 	};
 	std::vector<BrushRef> brushes;
 	std::vector<Triangle> triangles;
@@ -131,9 +135,9 @@ struct TraceWorld
 				f( y * nx + x );
 	}
 
-	void addBrush( const brush_t& b, bool sky ){
+	void addBrush( const brush_t& b, bool sky, bool liquid = false ){
 		const int index = static_cast<int>( brushes.size() );
-		brushes.push_back( { &b, sky } );
+		brushes.push_back( { &b, sky, liquid } );
 		forCells( b.minmax.mins[0], b.minmax.mins[1], b.minmax.maxs[0], b.minmax.maxs[1],
 		          [&]( int cellIndex ){ cellBrushes[cellIndex].push_back( index ); } );
 	}
@@ -211,6 +215,7 @@ Column Trace( TraceWorld& world, const SnowRegion& r, double x, double y ){
 			if ( BrushSpan( *world.brushes[index].brush, x, y, item.lo, item.hi ) ) {
 				item.sky = world.brushes[index].sky;
 				item.surface = false;
+				item.liquid = world.brushes[index].liquid;
 				items.push_back( item );
 			}
 		}
@@ -221,6 +226,7 @@ Column Trace( TraceWorld& world, const SnowRegion& r, double x, double y ){
 				item.hi = item.lo;
 				item.sky = false;
 				item.surface = true;
+				item.liquid = false;
 				items.push_back( item );
 			}
 		}
@@ -265,12 +271,17 @@ Column Trace( TraceWorld& world, const SnowRegion& r, double x, double y ){
 	column.open = column.top - column.bottom >= r.minHeight;
 
 	/* the solid the snow lands on: the stack of brushes touching the ground point from below; landing on a patch
-	   puts no limit, as before, since a patch has no thickness and what is under it is unknown */
+	   puts no limit, as before, since a patch has no thickness and what is under it is unknown; landing on a
+	   liquid allows no depth at all, since the part of a curtain under its surface would stay visible */
 	column.solidLo = -std::numeric_limits<float>::infinity();
 	bool onBrush = false;
 	float lo = ground;
 	for ( const Item& item : items )
 		if ( !item.sky && !item.surface && item.hi >= ground - 0.5f ) {
+			if ( item.liquid ) {
+				column.solidLo = ground;
+				return column;
+			}
 			onBrush = true;
 			lo = std::min( lo, item.lo );
 		}
@@ -279,7 +290,7 @@ Column Trace( TraceWorld& world, const SnowRegion& r, double x, double y ){
 		{
 			changed = false;
 			for ( const Item& item : items )
-				if ( !item.sky && !item.surface && item.lo < lo && item.hi >= lo - 0.5f ) {
+				if ( !item.sky && !item.surface && !item.liquid && item.lo < lo && item.hi >= lo - 0.5f ) {
 					lo = item.lo;
 					changed = true;
 				}
@@ -645,12 +656,16 @@ void SnowfallGenerate(){
 	/* sort what a falling flake can meet */
 	TraceWorld world;
 	world.setupGrid( all );
-	int numSky = 0, numSolid = 0, numPatches = 0;
+	int numSky = 0, numSolid = 0, numLiquid = 0, numPatches = 0;
 	for ( const brush_t& b : entities[0].brushes )
 	{
 		if ( b.compileFlags & C_SKY ) {
 			world.addBrush( b, true );
 			++numSky;
+		}
+		else if ( b.compileFlags & C_LIQUID ) {
+			world.addBrush( b, false, true );
+			++numLiquid;
 		}
 		else if ( ( b.compileFlags & C_SOLID ) && !( b.compileFlags & C_ALPHASHADOW ) ) {
 			world.addBrush( b, false );
@@ -678,7 +693,7 @@ void SnowfallGenerate(){
 			++numPatches;
 		}
 	}
-	Sys_Printf( "%9d sky brushes, %d solid brushes, %d patches traced\n", numSky, numSolid, numPatches );
+	Sys_Printf( "%9d sky brushes, %d solid brushes, %d liquid brushes, %d patches traced\n", numSky, numSolid, numLiquid, numPatches );
 
 	int brushNum = 1000000;
 	CurtainStats stats;
