@@ -917,6 +917,8 @@ void create_edit_menu( QMenuBar *menubar ){
 
 	create_menu_item_with_mnemonic( menu, "Select All Of Type", "SelectAllOfType" );
 	create_menu_item_with_mnemonic( menu, "Select Textured", "SelectTextured" );
+	create_menu_item_with_mnemonic( menu, "Select Textured Outdoor Faces", "SelectOutdoorFaces" );
+	create_menu_item_with_mnemonic( menu, "Select Textured Outdoor Brushes", "SelectOutdoorBrushes" );
 	create_menu_item_with_mnemonic( menu, "&Expand Selection To Primitives", "ExpandSelectionToPrimitives" );
 	create_menu_item_with_mnemonic( menu, "&Expand Selection To Entities", "ExpandSelectionToEntities" );
 	create_menu_item_with_mnemonic( menu, "&Expand Selection To Layers", "ExpandSelectionToLayers" );

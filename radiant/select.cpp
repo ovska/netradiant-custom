@@ -906,6 +906,239 @@ void Select_Touching(){
 	SelectByBounds<SelectionPolicy_Touching>::DoSelection( false );
 }
 
+
+/* Select Outdoor Faces / Brushes: visible brush faces with the texture browser's texture whose space in front is open
+   to the sky straight up, e.g. for a snowy variant of the outdoor ground, roofs and walls.
+   Points are sampled over each face, a little in front of it; one is outdoors when the first brush a vertical ray
+   from it enters, going up, is entered through a sky face. Brushes only: patches and models neither count nor block.
+   Nonsolid, clip, fog, areaportal and alpha tested faces do not block (q3map2's snowfall agrees on solids and sky).
+   A face is outdoors when at least half of its points are. */
+namespace
+{
+constexpr float c_outdoorSampleStep = 16;      /* sample spacing on a face */
+constexpr std::size_t c_outdoorMaxSamples = 400;
+constexpr float c_outdoorOffset = 0.5f;       /* samples lie this far in front of the face */
+constexpr float c_outdoorCell = 256;          /* xy grid cell for the brush lookup */
+
+struct OutdoorBrush
+{
+	const Brush* brush;
+	AABB bounds;
+};
+
+class OutdoorWorld
+{
+	std::vector<OutdoorBrush> m_brushes;
+	std::vector<std::vector<int>> m_cells;
+	float m_x0, m_y0;
+	int m_nx, m_ny;
+
+	int cellX( float x ) const {
+		return std::clamp( int( std::floor( ( x - m_x0 ) / c_outdoorCell ) ), 0, m_nx - 1 );
+	}
+	int cellY( float y ) const {
+		return std::clamp( int( std::floor( ( y - m_y0 ) / c_outdoorCell ) ), 0, m_ny - 1 );
+	}
+public:
+	OutdoorWorld(){
+		AABB all;
+		Scene_forEachBrush( GlobalSceneGraph(), [&]( BrushInstance& brushInstance ){
+			const Brush& brush = brushInstance.getBrush();
+			if ( brush.hasContributingFaces() ) {
+				m_brushes.push_back( OutdoorBrush{ &brush, brush.localAABB() } );
+				aabb_extend_by_aabb_safe( all, brush.localAABB() );
+			}
+		} );
+		if ( m_brushes.empty() ) {
+			m_x0 = m_y0 = 0;
+			m_nx = m_ny = 1;
+			m_cells.resize( 1 );
+			return;
+		}
+		m_x0 = all.origin.x() - all.extents.x();
+		m_y0 = all.origin.y() - all.extents.y();
+		m_nx = std::max( 1, int( std::ceil( all.extents.x() * 2 / c_outdoorCell ) ) );
+		m_ny = std::max( 1, int( std::ceil( all.extents.y() * 2 / c_outdoorCell ) ) );
+		m_cells.resize( std::size_t( m_nx ) * m_ny );
+		for ( std::size_t i = 0; i < m_brushes.size(); ++i )
+		{
+			const AABB& b = m_brushes[i].bounds;
+			for ( int y = cellY( b.origin.y() - b.extents.y() ); y <= cellY( b.origin.y() + b.extents.y() ); ++y )
+				for ( int x = cellX( b.origin.x() - b.extents.x() ); x <= cellX( b.origin.x() + b.extents.x() ); ++x )
+					m_cells[std::size_t( y ) * m_nx + x].push_back( int( i ) );
+		}
+	}
+
+	/* the span of the vertical line through x y inside a brush, and the face it is entered through from below */
+	static bool span( const Brush& brush, double x, double y, double& lo, double& hi, const Face*& entry ){
+		lo = -std::numeric_limits<double>::infinity();
+		hi = std::numeric_limits<double>::infinity();
+		entry = nullptr;
+		for ( const auto& face : brush )
+		{
+			const Plane3& plane = face->plane3();
+			const double side = plane.a * x + plane.b * y;
+			if ( std::fabs( plane.c ) < 1e-6 ) {
+				if ( side > plane.d + 1e-3 ) {
+					return false;   /* outside a vertical side */
+				}
+			}
+			else{
+				const double z = ( plane.d - side ) / plane.c;
+				if ( plane.c > 0 ) {
+					hi = std::min( hi, z );
+				}
+				else if ( z > lo ) {
+					lo = z;
+					entry = face.get();
+				}
+			}
+		}
+		return lo < hi - 1e-3;
+	}
+
+	static bool blocks( const Face& face ){
+		return ( face.getShader().shaderFlags() & ( QER_NONSOLID | QER_CLIP | QER_BOTCLIP | QER_FOG | QER_AREAPORTAL | QER_ALPHATEST ) ) == 0;
+	}
+
+	/* true if straight up from point the first brush entered is entered through a sky face */
+	bool openToSky( const Vector3& point ) const {
+		double nearest = std::numeric_limits<double>::infinity();
+		bool sky = false;
+		for ( const int index : m_cells[std::size_t( cellY( point.y() ) ) * m_nx + cellX( point.x() )] )
+		{
+			const OutdoorBrush& b = m_brushes[index];
+			if ( b.bounds.origin.z() + b.bounds.extents.z() < point.z()
+			  || std::fabs( point.x() - b.bounds.origin.x() ) > b.bounds.extents.x()
+			  || std::fabs( point.y() - b.bounds.origin.y() ) > b.bounds.extents.y() ) {
+				continue;
+			}
+			double lo, hi;
+			const Face* entry;
+			if ( !span( *b.brush, point.x(), point.y(), lo, hi, entry ) || hi <= point.z() ) {
+				continue;
+			}
+			if ( entry == nullptr || !blocks( *entry ) ) {
+				continue;   /* unbounded below (cannot happen in a closed brush), or one snow falls through */
+			}
+			if ( lo <= point.z() ) {
+				return false;   /* the point is inside a solid: the face is covered */
+			}
+			if ( lo < nearest ) {
+				nearest = lo;
+				sky = ( entry->getShader().shaderFlags() & QER_SKY ) != 0;
+			}
+		}
+		return sky;
+	}
+};
+
+/* sample points over a face, a little in front of it */
+std::vector<Vector3> Face_outdoorSamples( const Face& face ){
+	std::vector<Vector3> samples;
+	const Winding& winding = face.getWinding();
+	const Vector3 normal = face.plane3().normal();
+	const Vector3 offset = normal * c_outdoorOffset;
+
+	/* the face's own 2d axes */
+	const Vector3 worldUp = std::fabs( normal.z() ) < 0.9f? g_vector3_axis_z : g_vector3_axis_y;
+	const Vector3 u = vector3_normalised( worldUp - normal * vector3_dot( worldUp, normal ) );
+	const Vector3 v = vector3_cross( u, normal );
+	float u0 = std::numeric_limits<float>::max(), u1 = -u0, v0 = u0, v1 = -u0;
+	for ( const WindingVertex& w : winding )
+	{
+		const float wu = vector3_dot( w.vertex, u ), wv = vector3_dot( w.vertex, v );
+		u0 = std::min( u0, wu );
+		u1 = std::max( u1, wu );
+		v0 = std::min( v0, wv );
+		v1 = std::max( v1, wv );
+	}
+	float step = c_outdoorSampleStep;
+	while ( ( ( u1 - u0 ) / step + 1 ) * ( ( v1 - v0 ) / step + 1 ) > c_outdoorMaxSamples )
+		step *= 2;
+
+	/* inside the winding: on the centroid's side of every edge, whichever way the winding turns */
+	const auto edgeSide = [&]( std::size_t i, const Vector3& p ){
+		const Vector3& a = winding[i].vertex;
+		const Vector3& b = winding[( i + 1 ) % winding.numpoints].vertex;
+		return vector3_dot( vector3_cross( b - a, p - a ), normal );
+	};
+	const float turn = edgeSide( 0, face.centroid() ) < 0? -1.f : 1.f;
+	const auto inside = [&]( const Vector3& p ){
+		for ( std::size_t i = 0; i < winding.numpoints; ++i )
+			if ( edgeSide( i, p ) * turn < -1e-3f ) {
+				return false;
+			}
+		return true;
+	};
+	const Vector3 origin = face.centroid() - u * vector3_dot( face.centroid(), u ) - v * vector3_dot( face.centroid(), v );
+	for ( float su = u0 + std::fmod( u1 - u0, step ) / 2; su <= u1; su += step )
+		for ( float sv = v0 + std::fmod( v1 - v0, step ) / 2; sv <= v1; sv += step )
+		{
+			const Vector3 p = origin + u * su + v * sv;
+			if ( inside( p ) ) {
+				samples.push_back( p + offset );
+			}
+		}
+	if ( samples.empty() ) {
+		samples.push_back( face.centroid() + offset );
+	}
+	return samples;
+}
+
+bool Face_isOutdoors( const Face& face, const OutdoorWorld& world ){
+	if ( face.plane3().normal().z() < -0.01f ) {
+		return false;   /* faces looking down see no sky straight up */
+	}
+	const std::vector<Vector3> samples = Face_outdoorSamples( face );
+	std::size_t open = 0;
+	for ( const Vector3& p : samples )
+		if ( world.openToSky( p ) ) {
+			++open;
+		}
+	return open * 2 >= samples.size();
+}
+
+void Select_Outdoor( bool faces ){
+	const char* shader = TextureBrowser_GetSelectedShader();
+	const OutdoorWorld world;
+
+	GlobalSelectionSystem().setSelectedAllComponents( false );
+	GlobalSelectionSystem().setSelectedAll( false );
+
+	std::size_t numFaces = 0, numBrushes = 0;
+	Scene_forEachVisibleBrush( GlobalSceneGraph(), [&]( BrushInstance& brushInstance ){
+		bool brushOutdoors = false;
+		Brush_ForEachFaceInstance( brushInstance, [&]( FaceInstance& faceInstance ){
+			const Face& face = faceInstance.getFace();
+			if ( face.contributes() && shader_equal( face.GetShader(), shader ) && Face_isOutdoors( face, world ) ) {
+				brushOutdoors = true;
+				++numFaces;
+				if ( faces ) {
+					faceInstance.setSelected( SelectionSystem::eFace, true );
+				}
+			}
+		} );
+		if ( brushOutdoors ) {
+			++numBrushes;
+			if ( !faces ) {
+				brushInstance.setSelected( true );
+			}
+		}
+	} );
+
+	globalOutputStream() << "Select Outdoor: " << numFaces << " faces with " << shader << " on " << numBrushes << " brushes are open to the sky\n";
+}
+}
+
+void Select_OutdoorFaces(){
+	Select_Outdoor( true );
+}
+
+void Select_OutdoorBrushes(){
+	Select_Outdoor( false );
+}
+
 void Select_ProjectTexture( const texdef_t& texdef, const Vector3* direction ){
 	if ( GlobalSelectionSystem().Mode() != SelectionSystem::eComponent ) {
 		Scene_BrushProjectTexture_Selected( GlobalSceneGraph(), texdef, direction );
@@ -2216,6 +2449,8 @@ void Select_registerCommands(){
 	GlobalCommands_insert( "InvertSelection", makeCallbackF( Select_Invert ), QKeySequence( "I" ) );
 	GlobalCommands_insert( "SelectInside", makeCallbackF( Select_Inside ) );
 	GlobalCommands_insert( "SelectTouching", makeCallbackF( Select_Touching ) );
+	GlobalCommands_insert( "SelectOutdoorFaces", makeCallbackF( Select_OutdoorFaces ) );
+	GlobalCommands_insert( "SelectOutdoorBrushes", makeCallbackF( Select_OutdoorBrushes ) );
 	GlobalCommands_insert( "ExpandSelectionToPrimitives", makeCallbackF( Scene_ExpandSelectionToPrimitives ), QKeySequence( "Ctrl+E" ) );
 	GlobalCommands_insert( "ExpandSelectionToEntities", makeCallbackF( Scene_ExpandSelectionToEntities ), QKeySequence( "Shift+E" ) );
 	GlobalCommands_insert( "SelectConnectedEntities", makeCallbackF( SelectConnectedEntities ), QKeySequence( "Ctrl+Shift+E" ) );

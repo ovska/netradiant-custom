@@ -1293,6 +1293,9 @@ bool ShaderTemplate::parseQuake3( Tokeniser& tokeniser ){
 				else if ( string_equal_nocase( surfaceparm, "nonsolid" ) ) {
 					m_nFlags |= QER_NONSOLID;
 				}
+				else if ( string_equal_nocase( surfaceparm, "sky" ) ) {
+					m_nFlags |= QER_SKY;    /* e.g. caulksky, which has no skyparms */
+				}
 				else if ( string_equal_nocase( surfaceparm, "water" ) ||
 				          string_equal_nocase( surfaceparm, "lava" ) ||
 				          string_equal_nocase( surfaceparm, "slime") ){
